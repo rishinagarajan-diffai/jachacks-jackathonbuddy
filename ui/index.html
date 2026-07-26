@@ -455,10 +455,11 @@ function paint(snap) {
         <span class="meta">${p.owner ? "@" + p.owner : "unclaimed"} v${p.version}${
           p.revisions ? " / " + p.revisions + " rev" : ""
         }${p.symbols ? " / " + p.symbols + " sym" : ""}</span>
-        ${busy ? (p.stalled
-          ? `<span class="stalled">stalled</span>
-             <button class="key" data-act="cancel" data-path="${p.path}">cancel</button>`
-          : '<span class="busy">agents working...</span>') : ""}
+        ${busy ? `<span class="${p.stalled ? "stalled" : "busy"}">${
+            p.stalled ? "stalled" : "agents working..."}</span>${
+            mine ? `<button class="key" data-act="resume" data-path="${p.path}">resume</button>
+                   <button class="key" data-act="cancel" data-path="${p.path}">cancel</button>` : ""
+          }` : ""}
         <span class="cstat ${cs.cls}" style="margin-left:auto">${cs.text}</span>
         <button class="key" data-act="${mine ? "release" : "claim"}"
                 data-path="${p.path}" ${!mine && p.owner ? "disabled" : ""}
@@ -757,8 +758,16 @@ function liveBlock(path) {
   if (!box) {
     box = document.createElement("div");
     box.className = "live";
-    const ta = art.querySelector("textarea");
-    art.insertBefore(box, ta);
+    // Insert before the EDITOR CONTAINER, not the textarea: the textarea lives
+    // inside .edit alongside the gutter, so it is not a child of the pane and
+    // insertBefore threw. That exception happened on drive()'s first DOM call,
+    // which opened the run and then streamed nothing, wedging the pane.
+    const anchor = art.querySelector(".edit") || art.querySelector("textarea");
+    if (anchor && anchor.parentNode === art) {
+      art.insertBefore(box, anchor);
+    } else {
+      art.appendChild(box);
+    }
   }
   return box;
 }
@@ -788,16 +797,17 @@ async function drive(path, instruction, dry) {
       return;
     }
 
-    await call("Advance", { path, handle: me, instruction });
+    // An empty instruction means "resume": the run already exists, so opening
+    // another one would start a second run over the top of it.
+    if (instruction) {
+      await call("Advance", { path, handle: me, instruction });
+    }
     const box = liveBlock(path);
     if (box) box.innerHTML = "";
 
-    for (const role of ["planner", "coder"]) {
-      const ui = box ? hopRow(box, role) : null;
+    for (let hop = 0; hop < 3; hop++) {
+      let role = null, ui = null, text = "", toks = 0, failed = null;
       const t0 = Date.now();
-      let text = "", toks = 0, failed = null;
-      /* The model endpoint cold starts in ~4 minutes. Without this the pane says
-         "starting" and nothing else for the whole of it, which reads as a hang. */
       const waiting = setInterval(() => {
         if (toks || !ui) return;
         const secs = Math.round((Date.now() - t0) / 1000);
@@ -806,12 +816,13 @@ async function drive(path, instruction, dry) {
           : `${secs}s, waiting for first token`;
       }, 1000);
 
-      if (role === "coder" && ta) {
-        ta.value = "";
-        ta.classList.add("writing");
-      }
-
       await sse(path, frame => {
+        if (frame.k === "start") {
+          role = frame.role;
+          if (box) ui = hopRow(box, role);
+          if (role === "coder" && ta) { ta.value = ""; ta.classList.add("writing"); }
+          return;
+        }
         if (frame.k === "error") { failed = frame.m; return; }
         if (frame.k !== "tok") return;
         text += frame.t;
@@ -821,7 +832,7 @@ async function drive(path, instruction, dry) {
         if (role === "coder" && ta) {
           ta.value = text;
           ta.scrollTop = ta.scrollHeight;
-          syncPane(path);          // keep the line numbers honest while it types
+          syncPane(path);
         } else if (ui) {
           ui.body.innerHTML =
             text.replace(/</g, "&lt;") + '<span class="cursor">&#9608;</span>';
@@ -831,7 +842,14 @@ async function drive(path, instruction, dry) {
 
       clearInterval(waiting);
       if (ta) ta.classList.remove("writing");
-      if (failed) { fail(new Error(failed)); return; }
+
+      if (failed) {
+        // the server says this hop is the gate, which is not streamable
+        if (failed.indexOf("not streamable") !== -1) break;
+        fail(new Error(failed));
+        return;
+      }
+      if (!role) break;
       if (!text.trim()) {
         fail(new Error(`the ${role} hop returned nothing; pane left untouched`));
         return;
@@ -839,10 +857,8 @@ async function drive(path, instruction, dry) {
       if (ui) {
         ui.row.classList.add("finished");
         ui.row.querySelector(".dot").textContent = "ok";
-        ui.stat.textContent =
-          `${((Date.now() - t0) / 1000).toFixed(1)}s / ${toks} tok`;
-        if (role === "coder") ui.body.textContent = "";
-        else ui.body.textContent = text.trim();
+        ui.stat.textContent = `${((Date.now() - t0) / 1000).toFixed(1)}s / ${toks} tok`;
+        ui.body.textContent = role === "coder" ? "" : text.trim();
       }
 
       const c = await call("CommitHop", {
@@ -852,8 +868,9 @@ async function drive(path, instruction, dry) {
     }
 
     // the reviewer hop is the compile gate, not a stream
-    if (box) {
-      const ui = hopRow(box, "reviewer");
+    const box2 = liveBlock(path);
+    if (box2) {
+      const ui = hopRow(box2, "reviewer");
       ui.stat.textContent = "jac check";
       const out = await call("Advance", { path, handle: me });
       ui.row.classList.add("finished");
@@ -1008,6 +1025,10 @@ document.addEventListener("click", async ev => {
     if (b.dataset.act === "release") await call("Release", { path, handle: me });
     if (b.dataset.act === "dry") {
       drive(path, "dry run: add an endpoint", true);
+      return;
+    }
+    if (b.dataset.act === "resume") {
+      await drive(path, "", false);      // pick the run up where it stopped
       return;
     }
     if (b.dataset.act === "cancel") {
