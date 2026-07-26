@@ -1,0 +1,635 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>vibegraph</title>
+<style>
+  /* iTerm2 "Snazzy"-ish palette on a dark-background profile. */
+  :root {
+    --bg: #0f1113;
+    --pane: #16181c;
+    --chrome: #22252a;
+    --line: #2b2f36;
+    --fg: #c7ccd1;
+    --dim: #6b727c;
+    --red: #ff5c57;
+    --green: #5af78e;
+    --yellow: #f3f99d;
+    --blue: #57c7ff;
+    --magenta: #ff6ac1;
+    --cyan: #9aedfe;
+    --mono: "SF Mono", Menlo, Monaco, "Cascadia Mono", ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #08090a; color: var(--fg);
+    font: 13px/1.5 var(--mono);
+    display: grid; grid-template-rows: auto auto 1fr auto; height: 100vh;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* window chrome + tab strip */
+  .titlebar {
+    display: flex; align-items: center; gap: 8px; padding: 7px 12px;
+    background: linear-gradient(#2c3037, #22252a);
+    border-bottom: 1px solid #0b0c0e;
+  }
+  .lights { display: flex; gap: 7px; }
+  .light { width: 11px; height: 11px; border-radius: 99px; }
+  .l1 { background: #ff5f57; } .l2 { background: #febc2e; } .l3 { background: #28c840; }
+  .titlebar .title {
+    flex: 1; text-align: center; font-size: 12px; color: #9aa1a9;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .tabs {
+    display: flex; align-items: stretch; gap: 1px;
+    background: #1a1d21; border-bottom: 1px solid var(--line);
+    padding: 0 8px; font-size: 12px;
+  }
+  .tab {
+    padding: 6px 14px; color: var(--dim);
+    border-bottom: 2px solid transparent;
+  }
+  .tab.on { color: var(--fg); background: var(--bg); border-bottom-color: var(--green); }
+  .who { margin-left: auto; display: flex; align-items: center; gap: 12px; padding: 6px 4px; }
+  .who span { color: var(--dim); }
+  .who b { font-weight: 500; }
+  .off { opacity: .4; }
+
+  main { display: grid; grid-template-columns: 1fr 1fr; overflow: hidden; background: var(--bg); }
+
+  /* left: stacked split panes */
+  #panes { overflow-y: auto; padding: 0; }
+  .pane { border-bottom: 1px solid var(--line); background: var(--bg); }
+  .pane .bar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 5px 10px; background: var(--pane);
+    border-bottom: 1px solid var(--line); font-size: 12px;
+  }
+  .pane.mine .bar { background: #17211c; }
+  .path { color: var(--cyan); }
+  .meta { color: var(--dim); }
+  .busy { color: var(--yellow); }
+  .cmd { display: flex; align-items: center; gap: 8px; padding: 8px 10px; }
+  .ps1 { color: var(--green); user-select: none; }
+  input[type=text] {
+    flex: 1; background: transparent; border: 0; outline: 0;
+    color: var(--fg); font: inherit; padding: 2px 0;
+  }
+  input[type=text]::placeholder { color: #4d545d; }
+  input[type=text]:disabled { color: var(--dim); }
+  textarea {
+    width: 100%; min-height: 160px; resize: vertical;
+    background: #0c0e10; color: var(--fg); border: 0;
+    border-top: 1px solid var(--line);
+    padding: 9px 10px; font: 12px/1.6 var(--mono); outline: 0;
+  }
+  textarea::placeholder { color: #454b53; }
+  .note { color: var(--dim); padding: 0 10px 8px; font-size: 12px; }
+  .trace {
+    border-top: 1px solid var(--line); background: #0b0d0f;
+    padding: 7px 10px; font-size: 12px;
+  }
+  .trace .head { color: var(--dim); }
+  .trace .head b { color: var(--magenta); font-weight: 500; }
+  .trace .step { display: flex; gap: 10px; padding: 1px 0; }
+  .trace .role { color: var(--blue); width: 74px; }
+  .trace .st { width: 62px; }
+  .trace .ms { color: var(--dim); width: 62px; text-align: right; }
+  .trace .sum { color: var(--fg); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .s-done { color: var(--green); } .s-running { color: var(--yellow); } .s-failed { color: var(--red); }
+  .live { border-top: 1px solid var(--line); background: #0b0d0f; }
+  .live .hop {
+    display: flex; align-items: baseline; gap: 8px;
+    padding: 6px 10px 2px; font-size: 12px;
+  }
+  .live .hop .dot { color: var(--yellow); }
+  .live .hop.finished .dot { color: var(--green); }
+  .live .hop .role { color: var(--blue); }
+  .live .hop .stat { margin-left: auto; color: var(--dim); }
+  .live pre.think {
+    margin: 0; padding: 0 10px 8px 24px; color: #8f97a3;
+    font: 12px/1.55 var(--mono); white-space: pre-wrap; word-break: break-word;
+    max-height: 190px; overflow-y: auto;
+  }
+  .cursor { color: var(--green); animation: blink 1s steps(1) infinite; }
+  textarea.writing { color: var(--green); }
+  .note b { color: var(--yellow); font-weight: 500; }
+
+  /* buttons styled as bracketed terminal keys */
+  button {
+    background: transparent; border: 0; color: var(--dim);
+    font: inherit; cursor: pointer; padding: 2px 4px;
+  }
+  button::before { content: "["; } button::after { content: "]"; }
+  button:hover:not(:disabled) { color: var(--fg); }
+  button.key { color: var(--blue); }
+  button.go { color: var(--green); }
+  button:disabled { color: #3f454d; cursor: default; }
+
+  /* right: preview split */
+  aside { border-left: 1px solid var(--line); display: grid; grid-template-rows: auto 1fr; min-width: 0; }
+  aside .bar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 5px 10px; background: var(--pane); border-bottom: 1px solid var(--line); font-size: 12px;
+  }
+  iframe { width: 100%; height: 100%; border: 0; background: #fff; display: none; }
+  #pvempty { padding: 14px 12px; color: var(--dim); white-space: pre-wrap; }
+  #pvempty .g { color: var(--green); } #pvempty .y { color: var(--yellow); }
+
+  /* status line */
+  .status {
+    display: flex; gap: 18px; align-items: center;
+    padding: 5px 12px; background: var(--chrome);
+    border-top: 1px solid #0b0c0e; font-size: 12px; color: var(--dim);
+  }
+  #err { color: var(--red); margin-left: auto; }
+
+  /* login gate as a shell prompt */
+  #gate {
+    position: fixed; inset: 0; z-index: 5; background: #08090a;
+    display: grid; place-content: center; padding: 40px;
+  }
+  #gate .box { width: min(560px, 90vw); }
+  #gate p { color: var(--dim); margin: 0 0 14px; white-space: pre-wrap; }
+  #gate .line { display: flex; gap: 8px; align-items: center; }
+  #gate input {
+    flex: 1; background: transparent; border: 0; outline: 0;
+    color: var(--fg); font: inherit;
+  }
+  .caret { color: var(--green); animation: blink 1.1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+</style>
+
+<div class="titlebar">
+  <div class="lights"><i class="light l1"></i><i class="light l2"></i><i class="light l3"></i></div>
+  <div class="title" id="wtitle">vibegraph: studio</div>
+</div>
+
+<div class="tabs">
+  <div class="tab on">studio</div>
+  <div class="tab" id="tabpv">preview :8001</div>
+  <div class="who" id="presence"></div>
+</div>
+
+<main>
+  <section id="panes"></section>
+  <aside>
+    <div class="bar">
+      <span class="path">preview</span>
+      <span class="meta" id="pvnote">localhost:8001</span>
+      <button class="key" id="assemble" style="margin-left:auto">assemble &amp; run</button>
+      <button class="key" id="reload">reload</button>
+    </div>
+    <div id="pvempty"></div>
+    <iframe id="pv" src="about:blank"></iframe>
+  </aside>
+</main>
+
+<div class="status">
+  <span id="stwho">not joined</span>
+  <span id="stpanes">0 panes</span>
+  <span id="stver">v0</span>
+  <button class="key" id="add">+ pane</button>
+  <span id="err"></span>
+</div>
+
+<div id="gate">
+  <div class="box">
+    <p>vibegraph 0.1.0
+multiplayer vibecoding on a shared Jac graph
+
+pick a handle. anyone else on this studio sees you join.</p>
+    <div class="line">
+      <span class="ps1">studio login:</span>
+      <input type="text" id="handle" autocomplete="off" spellcheck="false" autofocus>
+      <span class="caret">&#9608;</span>
+      <button class="go" id="join">enter</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const API = "http://localhost:8000";
+const PREVIEW = "http://localhost:8001";
+let me = null, seen = -1, pvUp = false;
+
+async function call(walker, body) {
+  const r = await fetch(`${API}/walker/${walker}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  const env = await r.json();
+  const out = (env.data && env.data.reports && env.data.reports[0]) || {};
+  if (out.error) throw new Error(out.error);
+  if (!env.ok) throw new Error((env.error && env.error.message) || "request failed");
+  return out;
+}
+
+function fail(e) {
+  document.getElementById("err").textContent = e ? "error: " + String(e.message || e) : "";
+}
+
+function presence(members) {
+  document.getElementById("presence").innerHTML = members.map(m =>
+    `<span class="${m.online ? "" : "off"}" style="color:${m.color}">
+       ${m.online ? "*" : "."} <b>${m.handle}</b></span>`
+  ).join("");
+}
+
+const SPIN = ["|", "/", "-", "\\"];
+let tick = 0;
+
+/* The agent run is read off the shared graph, so this is the same trace every
+   browser in the studio sees, not a local echo of your own request. */
+function trace(p) {
+  const r = p.run;
+  if (!r) return "";
+  const rows = r.steps.map(st => {
+    const mark = st.status === "running" ? SPIN[tick % 4]
+               : st.status === "failed" ? "x" : "ok";
+    return `<div class="step">
+      <span class="role">${st.role}</span>
+      <span class="st s-${st.status}">${mark}</span>
+      <span class="ms">${st.ms ? st.ms + "ms" : ""}</span>
+      <span class="sum">${(st.summary || "").replace(/</g, "&lt;")}</span>
+    </div>`;
+  }).join("");
+  const pend = ["planner", "coder", "reviewer"]
+    .filter(role => !r.steps.some(st => st.role === role))
+    .map(role => `<div class="step">
+        <span class="role">${role}</span><span class="st" style="color:#3f454d">.</span>
+      </div>`).join("");
+  return `<div class="trace">
+    <div class="head">run> <b>${(r.instruction || "").replace(/</g, "&lt;")}</b>
+      @${r.author} [${r.status}] ${p.runs > 1 ? "(" + p.runs + " runs)" : ""}</div>
+    ${rows}${pend}
+  </div>`;
+}
+
+function paint(snap) {
+  presence(snap.members);
+  const host = document.getElementById("panes");
+
+  /* Carry live typing across the repaint: prompt boxes, unsaved pane edits, and
+     the caret. Without this, the poll silently eats whatever you were typing. */
+  const focused = document.activeElement;
+  const keepPath = focused && focused.dataset ? focused.dataset.path : null;
+  const keepPrompt = focused && focused.dataset ? focused.dataset.prompt : null;
+  const caret = focused && focused.selectionStart != null ? focused.selectionStart : null;
+  const prompts = {};
+  host.querySelectorAll("input[data-prompt]").forEach(el => {
+    if (el.value) prompts[el.dataset.prompt] = el.value;
+  });
+  const edits = {};
+  host.querySelectorAll("textarea[data-path]").forEach(el => {
+    if (dirty.has(el.dataset.path)) edits[el.dataset.path] = el.value;
+  });
+
+  host.innerHTML = snap.panes.map(p => {
+    const mine = p.owner === me;
+    const busy = p.status === "generating";
+    return `<article class="pane ${mine ? "mine" : ""}" data-pane="${p.path}">
+      <div class="bar">
+        <span class="path">${p.path}</span>
+        <span class="meta">${p.owner ? "@" + p.owner : "unclaimed"} v${p.version}${
+          p.revisions ? " / " + p.revisions + " rev" : ""
+        }</span>
+        ${busy ? '<span class="busy">agents working...</span>' : ""}
+        <button class="key" style="margin-left:auto" data-act="${mine ? "release" : "claim"}"
+                data-path="${p.path}" ${!mine && p.owner ? "disabled" : ""}
+                >${mine ? "release" : p.owner ? "locked" : "claim"}</button>
+      </div>
+      <div class="cmd">
+        <span class="ps1">${mine ? "ship>" : "    >"}</span>
+        <input type="text" data-prompt="${p.path}" autocomplete="off" spellcheck="false"
+          placeholder="${mine ? "describe the change, then hit return" : "claim this pane to prompt it"}"
+          ${mine && !busy ? "" : "disabled"}>
+        <button class="go" data-act="prompt" data-path="${p.path}"
+                ${mine && !busy ? "" : "disabled"}>run</button>
+      </div>
+      ${trace(p)}
+      ${p.note ? `<div class="note"># <b>${p.note}</b></div>` : ""}
+      <textarea data-path="${p.path}" ${mine ? "" : "readonly"} spellcheck="false"
+        placeholder="empty. prompt the agents above, or type Jac here.">${p.code}</textarea>
+      ${mine ? `<div class="cmd">
+        <button class="key" data-act="dry" data-path="${p.path}"
+          ${busy ? "disabled" : ""}>dry run</button>
+        <button class="key" data-act="save" data-path="${p.path}"
+          style="margin-left:auto">save edit</button></div>` : ""}
+    </article>`;
+  }).join("") || `<div class="note" style="padding:14px 12px">
+      no panes yet. hit <b>[+ pane]</b> in the status bar to claim a file.
+    </div>`;
+
+  Object.keys(prompts).forEach(path => {
+    const el = host.querySelector(`input[data-prompt="${path}"]`);
+    if (el) el.value = prompts[path];
+  });
+  Object.keys(edits).forEach(path => {
+    const el = host.querySelector(`textarea[data-path="${path}"]`);
+    if (el) el.value = edits[path];
+  });
+  const back = keepPrompt
+    ? host.querySelector(`input[data-prompt="${keepPrompt}"]`)
+    : (keepPath ? host.querySelector(`textarea[data-path="${keepPath}"]`) : null);
+  if (back) {
+    back.focus();
+    if (caret != null && back.setSelectionRange) {
+      try { back.setSelectionRange(caret, caret); } catch (e) { /* not selectable */ }
+    }
+  }
+
+  document.getElementById("stpanes").textContent =
+    snap.panes.length + (snap.panes.length === 1 ? " pane" : " panes");
+  document.getElementById("stver").textContent = "v" + snap.version;
+}
+
+/* The preview app only exists after Assemble boots it, so probe it and show a
+   terminal-style placeholder instead of the browser's own connection error. */
+function previewEmpty(msg) {
+  document.getElementById("pv").style.display = "none";
+  document.getElementById("pvempty").style.display = "block";
+  document.getElementById("pvempty").innerHTML = msg;
+}
+
+async function probePreview() {
+  let up = false;
+  try {
+    const r = await fetch(PREVIEW + "/healthz", { cache: "no-store" });
+    up = r.ok;
+  } catch (e) { up = false; }
+
+  document.getElementById("tabpv").style.color = up ? "var(--fg)" : "var(--dim)";
+  if (up && !pvUp) {
+    const f = document.getElementById("pv");
+    f.src = PREVIEW + "/docs";
+    f.style.display = "block";
+    document.getElementById("pvempty").style.display = "none";
+  } else if (!up) {
+    previewEmpty(
+      '<span class="g">$</span> curl localhost:8001/healthz\n' +
+      'curl: (7) Failed to connect to localhost port 8001: Connection refused\n\n' +
+      'Nothing is running here yet. The preview app does not exist until the\n' +
+      'studio assembles it: every pane gets written to disk, an entry module is\n' +
+      'generated to wire them together, and the result boots on port 8001.\n\n' +
+      '<span class="y">Claim a pane, put some Jac in it, then hit [assemble &amp; run] above.</span>'
+    );
+  }
+  pvUp = up;
+}
+
+/* Each hop of the agent graph is its own request, and the two long hops stream.
+   A walker cannot stream (its writes commit as one transaction and it answers
+   with one JSON envelope), and a streaming endpoint cannot touch the graph (no
+   context while SSE iterates), so the flow is: Advance to open the run, then per
+   hop stream the tokens for display and post the accumulated text back to
+   CommitHop, which persists it. The model runs once per hop either way. */
+let streaming = null;
+/* Panes with unsaved hand edits. A repaint must not throw away what someone is
+   in the middle of typing, so paint() keeps the local text for these. */
+const dirty = new Set();
+
+async function sse(path, onFrame) {
+  const resp = await fetch(`${API}/function/stream_hop`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path, handle: me }),
+  });
+  const reader = resp.body.getReader();
+  const dec = new TextDecoder();
+  const NL = String.fromCharCode(10);
+  let buf = "";
+  for (;;) {
+    const part = await reader.read();
+    if (part.done) break;
+    buf += dec.decode(part.value, { stream: true });
+    const blocks = buf.split(NL + NL);
+    buf = blocks.pop();
+    for (const block of blocks) {
+      for (const line of block.split(NL)) {
+        if (!line.startsWith("data:")) continue;
+        let frame;
+        try { frame = JSON.parse(line.slice(5).trim()); } catch (e) { continue; }
+        if (frame && typeof frame === "object") onFrame(frame);
+      }
+    }
+  }
+}
+
+/* The live block is rendered imperatively because polling repaints are paused
+   while a hop streams: the tokens are the source of truth on screen. */
+function liveBlock(path) {
+  const art = document.querySelector(`article[data-pane="${path}"]`);
+  if (!art) return null;
+  let box = art.querySelector(".live");
+  if (!box) {
+    box = document.createElement("div");
+    box.className = "live";
+    const ta = art.querySelector("textarea");
+    art.insertBefore(box, ta);
+  }
+  return box;
+}
+
+function hopRow(box, role) {
+  const row = document.createElement("div");
+  row.className = "hop";
+  row.innerHTML = `<span class="dot">*</span><span class="role">${role}</span>
+    <span class="stat">starting</span>`;
+  box.appendChild(row);
+  const body = document.createElement("pre");
+  body.className = "think";
+  box.appendChild(body);
+  return { row, body, stat: row.querySelector(".stat") };
+}
+
+async function drive(path, instruction, dry) {
+  const art0 = document.querySelector(`article[data-pane="${path}"]`);
+  const ta = art0 ? art0.querySelector("textarea") : null;
+  streaming = path;
+  try {
+    if (dry) {
+      let out = await call("Advance", { path, handle: me, instruction, dry: true });
+      for (let hop = 0; hop < 4 && !out.done; hop++) {
+        out = await call("Advance", { path, handle: me, dry: true });
+      }
+      return;
+    }
+
+    await call("Advance", { path, handle: me, instruction });
+    const box = liveBlock(path);
+    if (box) box.innerHTML = "";
+
+    for (const role of ["planner", "coder"]) {
+      const ui = box ? hopRow(box, role) : null;
+      const t0 = Date.now();
+      let text = "", toks = 0, failed = null;
+
+      if (role === "coder" && ta) {
+        ta.value = "";
+        ta.classList.add("writing");
+      }
+
+      await sse(path, frame => {
+        if (frame.k === "error") { failed = frame.m; return; }
+        if (frame.k !== "tok") return;
+        text += frame.t;
+        toks++;
+        const secs = ((Date.now() - t0) / 1000).toFixed(1);
+        if (ui) ui.stat.textContent = `${secs}s / ${toks} tok`;
+        if (role === "coder" && ta) {
+          ta.value = text;
+          ta.scrollTop = ta.scrollHeight;
+        } else if (ui) {
+          ui.body.innerHTML =
+            text.replace(/</g, "&lt;") + '<span class="cursor">&#9608;</span>';
+          ui.body.scrollTop = ui.body.scrollHeight;
+        }
+      });
+
+      if (ta) ta.classList.remove("writing");
+      if (failed) { fail(new Error(failed)); return; }
+      if (ui) {
+        ui.row.classList.add("finished");
+        ui.row.querySelector(".dot").textContent = "ok";
+        ui.stat.textContent =
+          `${((Date.now() - t0) / 1000).toFixed(1)}s / ${toks} tok`;
+        if (role === "coder") ui.body.textContent = "";
+        else ui.body.textContent = text.trim();
+      }
+
+      const c = await call("CommitHop", {
+        path, handle: me, role, text, ms: Date.now() - t0,
+      });
+      if (c.error) { fail(new Error(c.error)); return; }
+    }
+
+    // the reviewer hop is the compile gate, not a stream
+    if (box) {
+      const ui = hopRow(box, "reviewer");
+      ui.stat.textContent = "jac check";
+      const out = await call("Advance", { path, handle: me });
+      ui.row.classList.add("finished");
+      ui.row.querySelector(".dot").textContent = out.error ? "x" : "ok";
+      const last = (out.run && out.run.steps || []).slice(-1)[0];
+      ui.stat.textContent = last ? `${last.ms}ms` : "";
+      ui.body.textContent = last ? last.summary : (out.error || "");
+    } else {
+      await call("Advance", { path, handle: me });
+    }
+  } catch (e) {
+    fail(e);
+  } finally {
+    streaming = null;
+    dirty.delete(path);
+    await refresh(true);
+  }
+}
+
+async function refresh(force) {
+  if (streaming) return;   // tokens on screen are newer than any snapshot
+  try {
+    const snap = await call("Snapshot", { handle: me || "" });
+    if (force || snap.version !== seen || snap.panes.some(p => p.status === "generating")) {
+      seen = snap.version;
+      paint(snap);
+      pace(snap);
+      document.getElementById("pvnote").textContent = snap.preview.replace("http://", "");
+    }
+    fail(null);
+  } catch (e) { fail(e); }
+}
+
+/* Poll harder while anything is mid-run so the trace reads as live. */
+let fast = null;
+function pace(snap) {
+  const busy = snap.panes.some(p => p.status === "generating");
+  if (busy && !fast) fast = setInterval(() => { tick++; refresh(true); }, 500);
+  if (!busy && fast) { clearInterval(fast); fast = null; }
+}
+
+document.getElementById("join").onclick = async () => {
+  const h = document.getElementById("handle").value.trim();
+  if (!h) return;
+  try {
+    const out = await call("Join", { handle: h });
+    me = out.me.handle;
+    document.getElementById("gate").remove();
+    document.getElementById("stwho").innerHTML =
+      `<span style="color:${out.me.color}">${me}</span>@studio`;
+    document.getElementById("wtitle").textContent = me + "@vibegraph: studio";
+    seen = -1;
+    await refresh(true);
+    await probePreview();
+    setInterval(refresh, 1500);
+    setInterval(probePreview, 4000);
+  } catch (e) { fail(e); }
+};
+document.getElementById("handle").onkeydown = e => {
+  if (e.key === "Enter") document.getElementById("join").click();
+};
+
+document.getElementById("add").onclick = async () => {
+  const path = prompt("file to claim, e.g. api/feed.jac");
+  if (!path) return;
+  try { await call("Claim", { path, handle: me }); await refresh(true); }
+  catch (e) { fail(e); }
+};
+
+document.getElementById("assemble").onclick = async () => {
+  try {
+    previewEmpty('<span class="g">$</span> jac start main.jac --port 8001\nassembling panes and booting...');
+    pvUp = false;
+    await call("Assemble", {});
+    await refresh(true);
+    for (const wait of [1500, 3000, 5000, 8000]) {
+      setTimeout(probePreview, wait);
+    }
+  } catch (e) { fail(e); }
+};
+
+document.getElementById("reload").onclick = () => {
+  pvUp = false;
+  probePreview();
+};
+
+document.addEventListener("click", async ev => {
+  const b = ev.target.closest("button[data-act]");
+  if (!b) return;
+  const path = b.dataset.path;
+  try {
+    if (b.dataset.act === "claim") await call("Claim", { path, handle: me });
+    if (b.dataset.act === "release") await call("Release", { path, handle: me });
+    if (b.dataset.act === "dry") {
+      drive(path, "dry run: add an endpoint", true);
+      return;
+    }
+    if (b.dataset.act === "save") {
+      const code = document.querySelector(`textarea[data-path="${path}"]`).value;
+      await call("Edit", { path, handle: me, code });
+      dirty.delete(path);
+    }
+    if (b.dataset.act === "prompt") {
+      const box = document.querySelector(`input[data-prompt="${path}"]`);
+      const instruction = box.value.trim();
+      if (!instruction) return;
+      box.value = "";
+      drive(path, instruction, false);
+      return;
+    }
+    await refresh(true);
+  } catch (e) { fail(e); }
+});
+
+document.addEventListener("input", ev => {
+  const t = ev.target;
+  if (t && t.tagName === "TEXTAREA" && t.dataset.path) dirty.add(t.dataset.path);
+});
+
+document.addEventListener("keydown", ev => {
+  if (ev.key === "Enter" && ev.target.dataset && ev.target.dataset.prompt) {
+    const path = ev.target.dataset.prompt;
+    document.querySelector(`button[data-act="prompt"][data-path="${path}"]`).click();
+  }
+});
+</script>

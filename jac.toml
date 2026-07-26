@@ -1,0 +1,12 @@
+[project]
+name = "vibegraph"
+version = "0.1.0"
+description = "Headless Jac API service (server walkers, no client)"
+entry-point = "main.sv.jac"
+kind = "service"
+
+[dependencies]
+byllm = "~=0.6"
+
+[dev-dependencies]
+watchdog = ">=3.0.0"

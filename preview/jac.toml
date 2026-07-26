@@ -1,0 +1,8 @@
+[project]
+name = "preview"
+version = "0.1.0"
+description = "The app the studio is assembling (overwritten by Assemble)"
+entry-point = "main.jac"
+kind = "service"
+
+[dependencies]

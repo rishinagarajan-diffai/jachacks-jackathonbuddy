@@ -1,0 +1,142 @@
+"""The codegen agent graph: planner -> coder -> reviewer.
+
+Each node is a `by llm()` function. The edges live in `main.sv.jac`, which walks
+them one hop per request and writes an AgentRun + Step per hop, so the run shows
+up on /graph and in every browser instead of being invisible control flow.
+
+The planner and coder **stream**: `by llm(stream=True)` returns a generator of
+token chunks, which the server forwards to the browser as SSE frames. That is
+why both return `str` rather than a typed obj: byLLM only streams `str` returns,
+and streaming is worth more than a schema here, because the compiler
+(`jac check`) is the real validator downstream. The reviewer stays typed. It is
+advisory, it runs only when a draft fails to compile, and nobody watches it.
+"""
+
+import os;
+import subprocess;
+import from jaclang.byllm.lib { Model }
+
+# The guides that ship with the toolchain, used as the coder's reference. A
+# general-purpose model writes fluent Python and near-miss Jac (it reaches for
+# `walker pub`, `-->` to connect, Python lambdas), so the fix is not more
+# prompt-scolding, it is handing it the actual language reference. `jac guide`
+# is authoritative and versioned with the installed jaclang, so it cannot drift
+# from the compiler the way a hand-written primer would.
+glob PRIMER_GUIDES: list[str] = [
+    "jac-core-cheatsheet",
+    "jac-node-edge-patterns",
+    "jac-walker-patterns",
+    "jac-sv-endpoints"
+];
+
+def _load_primer() -> str {
+    parts: list[str] = [];
+    for name in PRIMER_GUIDES {
+        try {
+            done = subprocess.run(
+                ["jac", "guide", name],
+                capture_output=True,
+                text=True,
+                timeout=30
+            );
+            if done.returncode == 0 and done.stdout {
+                parts.append("### " + name + chr(10) + done.stdout.strip());
+            }
+        } except Exception {
+            ;
+        }
+    }
+    return (chr(10) * 2).join(parts);
+}
+
+# Loaded once at import, which for the server means once at boot.
+glob JAC_PRIMER: str = _load_primer();
+
+
+def jac_primer() -> str {
+    return JAC_PRIMER;
+}
+
+# Provider comes from the environment so the studio can be pointed at a
+# different backend without touching the agent definitions.
+glob coder_llm: Model = Model(
+    model_name=os.getenv("VIBEGRAPH_MODEL", "openai/llm")
+);
+
+obj Review {
+    has approved: bool,
+        issues: list[str],
+        code: str;
+}
+
+sem Review.approved = "True if the code is valid Jac that satisfies the request.";
+sem Review.issues = "What is wrong. Empty when approved.";
+sem Review.code = "The corrected COMPLETE file contents. When approved, return the code unchanged.";
+
+# --- hop 1: planner, streams ----------------------------------------------
+
+def plan_change(
+    path: str,
+    current: str,
+    request: str,
+    siblings: str,
+    rules: str
+) -> str by coder_llm(stream=True, temperature=0.2, max_tokens=600);
+
+sem plan_change = """Think through how to change one file of a shared Jac web app, out loud.
+Write it as a short reasoning pass a teammate can read while you work: one line on
+what the file needs to become, then the concrete edits as numbered lines. Name the
+Jac constructs you will use (node, edge, walker:pub, def:pub, has fields). Keep it
+under 12 lines and do not write the implementation yet. Plan only for the named
+file: other people own the sibling files.""";
+sem plan_change.path = "The file this pane owns, e.g. 'api/feed.jac'.";
+sem plan_change.current = "Current contents of the file. Empty if it does not exist yet.";
+sem plan_change.request = "What the pane's owner asked for, in their words.";
+sem plan_change.siblings = "The other panes in the studio: their paths and what they define. Do not edit them; stay compatible with them.";
+sem plan_change.rules = """The authoritative Jac language reference, taken from the installed toolchain.
+Jac is not Python and not JSX. Follow this reference exactly and prefer it over any
+habit from another language: it describes the compiler that will reject your output.""";
+
+# --- hop 2: coder, streams ------------------------------------------------
+
+def write_code(
+    path: str,
+    current: str,
+    request: str,
+    plan: str,
+    siblings: str,
+    rules: str
+) -> str by coder_llm(stream=True, temperature=0.2, max_tokens=4000);
+
+sem write_code = """Write the complete new contents of one Jac file, following the plan.
+Output ONLY the file contents: no markdown fences, no commentary before or after,
+no '...rest unchanged' abbreviations. The string you return replaces the file
+verbatim.
+
+This file is assembled into a running server, so anything callable over HTTP is
+spawned on root: a `walker:pub` must therefore have `can <name> with Root entry`,
+never `with SomeNode entry`, or it never fires. Inputs arrive as `has` fields on
+the walker (`has action: str;`) and are read as `self.action`, not invented inline.
+Report real values with `report`, and create nodes with `here ++> Node(...)`.""";
+sem write_code.path = "The file being written.";
+sem write_code.current = "Current contents, to edit rather than replace wholesale where sensible.";
+sem write_code.request = "What the owner asked for, in their words.";
+sem write_code.plan = "The planner's reasoning, read back off the graph.";
+sem write_code.siblings = "The other panes. Import from them rather than duplicating their definitions.";
+sem write_code.rules = """The authoritative Jac language reference, taken from the installed toolchain.
+Jac is not Python and not JSX. Follow this reference exactly and prefer it over any
+habit from another language: it describes the compiler that will reject your output.""";
+
+# --- hop 3: reviewer, typed, runs only when a draft fails to compile -------
+
+def review_code(path: str, code: str, request: str, rules: str) -> Review by coder_llm(temperature=0.0, max_tokens=4000);
+
+sem review_code = """Review generated Jac that failed to compile and return a corrected version.
+Reject Python-isms (missing semicolons, `def` where `can` is required, Python lambdas,
+colons instead of braces) and JSX-isms.""";
+sem review_code.path = "The file being reviewed.";
+sem review_code.code = "The candidate file contents.";
+sem review_code.request = "What the owner originally asked for.";
+sem review_code.rules = """The authoritative Jac language reference. Check the code against this, not
+against your recollection of Jac. If the reference shows a form the code already uses,
+that form is correct: do not "fix" it.""";

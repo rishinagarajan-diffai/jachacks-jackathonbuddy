@@ -1,0 +1,15 @@
+# persisted graph: this is the studio's database, not source
+.jac/
+
+# model endpoint and key
+.env
+
+# preview/ is scratch. Assemble overwrites it with whatever the panes contain,
+# so the generated app is deliberately not tracked.
+preview/*.jac
+preview/.preview.pid
+preview/preview.log
+
+# python bytecode from demo.py
+__pycache__/
+*.pyc

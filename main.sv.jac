@@ -1,0 +1,916 @@
+"""vibegraph -- multiplayer vibecoding on a shared Jac graph.
+
+The graph IS the shared state. One `Studio` hangs off the anonymous root, so
+every browser that hits a `:pub` walker is looking at the same canvas with no
+database, no CRDT library, and no websocket fan-out. Contention is avoided by
+ownership rather than merging: a `Pane` is one file, claimed by one `Member`,
+and only its owner can prompt against it.
+
+Layout:
+    root --> Studio
+    Studio -:Holds:->  Pane      (one file on the canvas)
+    Studio -:Present:-> Member   (a human in the room)
+    Pane   -:History:-> Revision (append-only, newest last)
+
+Every user action is a walker. `version` on Studio is the poll cursor: the UI
+asks for a snapshot, compares versions, and repaints when it moves.
+"""
+
+import time;
+import os;
+import subprocess;
+import from typing { Generator }
+import from agents { plan_change, write_code, review_code, jac_primer }
+
+glob PREVIEW_DIR: str = "preview";
+glob PREVIEW_PORT: str = "8001";
+glob COLORS: list[str] = [
+    "#e6584f", "#3d9970", "#4a7fd4", "#d98d2b", "#8e5bd1", "#2aa9a3"
+];
+
+node Studio {
+    has name: str = "main",
+        version: int = 0;
+}
+
+node Member {
+    has handle: str,
+        color: str = "#888888",
+        last_seen: float = 0.0;
+}
+
+node Pane {
+    has path: str,
+        code: str = "",
+        owner: str = "",
+        status: str = "idle",
+        note: str = "",
+        version: int = 0,
+        updated: float = 0.0;
+}
+
+node AgentRun {
+    has instruction: str,
+        author: str,
+        status: str = "planning",
+        note: str = "",
+        started: float = 0.0,
+        finished: float = 0.0;
+}
+
+node Step {
+    has role: str,
+        status: str = "running",
+        summary: str = "",
+        preview: str = "",
+        started: float = 0.0,
+        finished: float = 0.0;
+}
+
+node Revision {
+    has prompt: str,
+        code: str,
+        author: str,
+        note: str = "",
+        ts: float = 0.0;
+}
+
+edge Holds: Studio --> Pane {}
+
+edge Present: Studio --> Member {}
+
+edge History: Pane --> Revision {}
+
+edge Ran: Pane --> AgentRun {}
+
+edge Did: AgentRun --> Step {}
+
+# --- graph helpers (underscore keeps them off the HTTP surface) ------------
+
+# Get-or-create the one shared studio.
+def _studio(r: Root) -> Studio {
+    found = [r -->[?:Studio]];
+    if found {
+        return found[0];
+    }
+    return (r ++> Studio(name="main")) as Studio;
+}
+
+def _member(s: Studio, who: str) -> Member {
+    existing = [s ->:Present:->[?handle == who]];
+    if existing {
+        return existing[0];
+    }
+    color = COLORS[len([s ->:Present:->]) % len(COLORS)];
+    return (s +>:Present():+> Member(handle=who, color=color)) as Member;
+}
+
+def _pane(s: Studio, target: str) -> Pane | None {
+    found = [s ->:Holds:->[?path == target]];
+    if found {
+        return found[0];
+    }
+    return None;
+}
+
+# A one-line shape of a pane, so sibling agents stay compatible with it.
+def _summarize(code: str) -> str {
+    names: list[str] = [];
+    for line in code.split(chr(10)) {
+        trimmed = line.strip();
+        for kw in ["node ", "edge ", "walker ", "obj ", "def ", "def:pub ", "enum "] {
+            if trimmed.startswith(kw) {
+                names.append(trimmed[:80]);
+            }
+        }
+    }
+    if not names {
+        return "(empty)";
+    }
+    return "; ".join(names[:12]);
+}
+
+def _siblings(s: Studio, path: str) -> str {
+    lines: list[str] = [];
+    for p in [s ->:Holds:->] {
+        if p.path != path {
+            lines.append(p.path + " -> " + _summarize(p.code));
+        }
+    }
+    if not lines {
+        return "(no other panes yet)";
+    }
+    return chr(10).join(lines);
+}
+
+# The live trace of one agent run: the three nodes and where it is now. This is
+# read straight off the graph, so every browser sees the same in-flight state.
+def _run_json(r: AgentRun) -> dict {
+    steps: list[dict] = [];
+    for st in [r ->:Did:->] {
+        steps.append({
+            "role": st.role,
+            "status": st.status,
+            "summary": st.summary,
+            "preview": st.preview,
+            "ms": int((st.finished - st.started) * 1000) if st.finished else 0
+        });
+    }
+    return {
+        "instruction": r.instruction,
+        "author": r.author,
+        "status": r.status,
+        "note": r.note,
+        "steps": steps
+    };
+}
+
+def _latest_run(p: Pane) -> AgentRun | None {
+    runs = [p ->:Ran:->];
+    if runs {
+        return runs[-1];
+    }
+    return None;
+}
+
+def _pane_json(p: Pane) -> dict {
+    run = _latest_run(p);
+    return {
+        "path": p.path,
+        "code": p.code,
+        "owner": p.owner,
+        "status": p.status,
+        "note": p.note,
+        "version": p.version,
+        "updated": p.updated,
+        "revisions": len([p ->:History:->]),
+        "runs": len([p ->:Ran:->]),
+        "run": _run_json(run) if run is not None else None
+    };
+}
+
+def _snapshot(s: Studio) -> dict {
+    panes: list[dict] = [];
+    for p in [s ->:Holds:->] {
+        panes.append(_pane_json(p));
+    }
+    members: list[dict] = [];
+    now = time.time();
+    for m in [s ->:Present:->] {
+        members.append({
+            "handle": m.handle,
+            "color": m.color,
+            "online": (now - m.last_seen) < 20.0
+        });
+    }
+    return {
+        "version": s.version,
+        "panes": panes,
+        "members": members,
+        "preview": "http://localhost:" + PREVIEW_PORT
+    };
+}
+
+def _touch(s: Studio) {
+    s.version += 1;
+}
+
+# --- agent run bookkeeping ------------------------------------------------
+
+def _open_step(r: AgentRun, role: str) -> Step {
+    return (r +>:Did():+> Step(role=role, status="running", started=time.time())) as Step;
+}
+
+def _close_step(st: Step, summary: str, preview: str) {
+    st.status = "done";
+    st.summary = summary;
+    st.preview = preview[:600];
+    st.finished = time.time();
+}
+
+def _fail_run(s: Studio, p: Pane, r: AgentRun, st: Step, why: str) {
+    st.status = "failed";
+    st.summary = why[:200];
+    st.finished = time.time();
+    r.status = "failed";
+    r.note = why[:200];
+    r.finished = time.time();
+    p.status = "idle";
+    _touch(s);
+}
+
+# Which hop is next: the first role with no closed Step yet.
+def _next_stage(r: AgentRun) -> str {
+    done: list[str] = [];
+    for st in [r ->:Did:->] {
+        if st.status == "done" {
+            done.append(st.role);
+        }
+    }
+    for role in ["planner", "coder", "reviewer"] {
+        if role not in done {
+            return role;
+        }
+    }
+    return "";
+}
+
+def _step_output(r: AgentRun, role: str) -> str {
+    for st in [r ->:Did:->] {
+        if st.role == role {
+            return st.preview;
+        }
+    }
+    return "";
+}
+
+def _step_summary(r: AgentRun, role: str) -> str {
+    for st in [r ->:Did:->] {
+        if st.role == role {
+            return st.summary;
+        }
+    }
+    return "";
+}
+
+def _finish_run(s: Studio, p: Pane, r: AgentRun, code: str, note: str) {
+    r.status = "done";
+    r.note = note;
+    r.finished = time.time();
+    p +>:History():+> Revision(
+        prompt=r.instruction,
+        code=code,
+        author=r.author,
+        note=note,
+        ts=time.time()
+    );
+    p.code = code;
+    p.note = note;
+    p.status = "idle";
+    p.version += 1;
+    p.updated = time.time();
+}
+
+# Streamed output is raw text, so it can arrive wrapped in a markdown fence no
+# matter how firmly the prompt says otherwise. Strip it rather than failing.
+def _strip_fences(text: str) -> str {
+    body = text.strip();
+    if not body.startswith("```") {
+        return body;
+    }
+    lines = body.split(chr(10));
+    keep: list[str] = [];
+    for line in lines {
+        if line.strip().startswith("```") {
+            continue;
+        }
+        keep.append(line);
+    }
+    return chr(10).join(keep).strip();
+}
+
+def _first_line(text: str) -> str {
+    for line in text.split(chr(10)) {
+        clean = line.strip().lstrip("#").strip();
+        if clean {
+            return clean[:180];
+        }
+    }
+    return "(no summary)";
+}
+
+# --- the compiler as a reviewer -------------------------------------------
+#
+# An LLM reviewing its own unfamiliar-language output is not a check, it is a
+# second opinion from the same weak source. Measured with DeepSeek-V4-Flash: the
+# reviewer "fixed" a valid `walker:pub` into an invalid `walker pub` and invented
+# a dozen semicolon errors. `jac check` cannot hallucinate, so it is the gate,
+# and the LLM reviewer is demoted to advisory.
+
+# Empty string when the candidate compiles. Otherwise the diagnostics.
+def _compile_errors(path: str, code: str) -> str {
+    base = os.path.basename(path);
+    if not base.endswith(".jac") {
+        base = base + ".jac";
+    }
+    scratch = os.path.join(PREVIEW_DIR, "_check_" + base);
+    fh = open(scratch, "w");
+    fh.write(code);
+    fh.close();
+    try {
+        done = subprocess.run(
+            ["jac", "check", os.path.basename(scratch)],
+            cwd=PREVIEW_DIR,
+            capture_output=True,
+            text=True,
+            timeout=90
+        );
+        blob = done.stdout + done.stderr;
+    } except Exception as e {
+        blob = "check did not run: " + str(e);
+    }
+    try {
+        os.remove(scratch);
+    } except OSError {
+        ;
+    }
+    if "error[" not in blob {
+        return "";
+    }
+    keep: list[str] = [];
+    for line in blob.split(chr(10)) {
+        if "error[" in line or line.strip().startswith("help:") {
+            keep.append(line.strip());
+        }
+    }
+    return chr(10).join(keep[:8]);
+}
+
+# The reviewer hop, shared by the streaming and non-streaming paths. `jac check`
+# is the gate; the model only gets a say when the draft is already broken.
+def _settle_reviewer(
+    s: Studio,
+    p: Pane,
+    run: AgentRun,
+    step: Step,
+    siblings: str
+) -> dict {
+    draft_code = _step_output(run, "coder");
+    # the planner's opening line is what the pane owner wants to read later,
+    # not the coder's "wrote 19 lines"
+    note = _first_line(_step_output(run, "planner"));
+
+    errs = _compile_errors(p.path, draft_code);
+    if not errs {
+        _close_step(step, "jac check clean", draft_code);
+        _finish_run(s, p, run, draft_code, note);
+        _touch(s);
+        return {"summary": "jac check clean", "compiled": True};
+    }
+
+    verdict = review_code(p.path, draft_code, run.instruction, jac_primer());
+    fixed_code = _strip_fences(verdict.code);
+    if not _compile_errors(p.path, fixed_code) {
+        _close_step(step, "reviewer fixed it, jac check clean", fixed_code);
+        _finish_run(s, p, run, fixed_code, note + " (reviewer fixed)");
+        _touch(s);
+        return {"summary": "reviewer fixed it, jac check clean", "compiled": True};
+    }
+
+    repaired = "";
+    for tok in write_code(
+        p.path,
+        draft_code,
+        run.instruction + chr(10) + "The code does not compile. Fix exactly these errors "
+        + "from `jac check` and change nothing else:" + chr(10) + errs,
+        _step_output(run, "planner"),
+        siblings,
+        jac_primer()
+    ) {
+        repaired += tok;
+    }
+    repaired = _strip_fences(repaired);
+    left = _compile_errors(p.path, repaired);
+    if not left {
+        _close_step(step, "repaired from jac check output", repaired);
+        _finish_run(s, p, run, repaired, note + " (repaired via jac check)");
+        _touch(s);
+        return {"summary": "repaired from jac check output", "compiled": True};
+    }
+    _close_step(step, "still failing jac check: " + left[:160], repaired);
+    _finish_run(
+        s, p, run, repaired,
+        note + " (WARNING: does not compile, excluded from assemble)"
+    );
+    _touch(s);
+    return {"summary": "still failing jac check", "compiled": False};
+}
+
+# --- preview: write the canvas to disk and (re)boot the assembled app -----
+
+# Public symbols a pane exports. An endpoint only registers if the entry
+# module references it by name (a bare `import mod;` is not enough), so this
+# is what makes an assembled pane actually reachable over HTTP.
+def _pub_names(code: str) -> list[str] {
+    names: list[str] = [];
+    for line in code.split(chr(10)) {
+        trimmed = line.strip();
+        for kw in ["def:pub ", "walker:pub "] {
+            if trimmed.startswith(kw) {
+                rest = trimmed[len(kw):];
+                for sep in ["(", " ", "{", ":"] {
+                    rest = rest.split(sep)[0];
+                }
+                if rest {
+                    names.append(rest);
+                }
+            }
+        }
+    }
+    return names;
+}
+
+# Generate the entry module that pulls every pane into the running app.
+def _entry_module(s: Studio) -> str {
+    lines: list[str] = ['"""Generated by vibegraph Assemble. Edited panes overwrite this."""'];
+    for p in _compiling_panes(s) {
+        if p.path == "main.jac" {
+            continue;
+        }
+        dotted = p.path.removesuffix(".jac").replace("/", ".");
+        names = _pub_names(p.code);
+        if names {
+            lines.append("import from " + dotted + " { " + ", ".join(names) + " }");
+        } else {
+            lines.append("import " + dotted + ";");
+        }
+    }
+    lines.append("");
+    lines.append("def:pub studio_manifest() -> list[str] {");
+    lines.append("    return " + str([p.path for p in _compiling_panes(s)]) + ";");
+    lines.append("}");
+    return chr(10).join(lines);
+}
+
+# Panes that do not compile are left out rather than breaking the whole app.
+def _compiling_panes(s: Studio) -> list[Pane] {
+    ok: list[Pane] = [];
+    for p in [s ->:Holds:->] {
+        if p.code.strip() == "" or not _compile_errors(p.path, p.code) {
+            ok.append(p);
+        }
+    }
+    return ok;
+}
+
+def _write_preview(s: Studio) -> list[str] {
+    written: list[str] = [];
+    owns_entry = False;
+    for p in _compiling_panes(s) {
+        target = os.path.join(PREVIEW_DIR, p.path);
+        parent = os.path.dirname(target);
+        if parent {
+            os.makedirs(parent, exist_ok=True);
+        }
+        handle = open(target, "w");
+        handle.write(p.code);
+        handle.close();
+        written.append(p.path);
+        if p.path == "main.jac" {
+            owns_entry = True;
+        }
+    }
+    if not owns_entry {
+        entry = open(os.path.join(PREVIEW_DIR, "main.jac"), "w");
+        entry.write(_entry_module(s));
+        entry.close();
+        written.append("main.jac (generated)");
+    }
+    return written;
+}
+
+# Boot (or reboot) the assembled app on PREVIEW_PORT.
+def _restart_preview -> str {
+    pidfile = os.path.join(PREVIEW_DIR, ".preview.pid");
+    if os.path.exists(pidfile) {
+        try {
+            fh = open(pidfile);
+            old = int(fh.read().strip());
+            fh.close();
+            os.kill(old, 15);
+        } except Exception {
+            ;
+        }
+    }
+    log = open(os.path.join(PREVIEW_DIR, "preview.log"), "w");
+    proc = subprocess.Popen(
+        ["jac", "start", "main.jac", "--port", PREVIEW_PORT, "--no-client"],
+        cwd=PREVIEW_DIR,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL
+    );
+    out = open(pidfile, "w");
+    out.write(str(proc.pid));
+    out.close();
+    return "booting pid " + str(proc.pid);
+}
+
+# --- walkers: every user action ------------------------------------------
+
+walker:pub Join {
+    """Enter the studio. Idempotent -- re-joining just refreshes presence."""
+    has handle: str,
+        reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        m = _member(s, self.handle);
+        m.last_seen = time.time();
+        _touch(s);
+        report {"me": {"handle": m.handle, "color": m.color}, "studio": _snapshot(s)};
+    }
+}
+
+walker:pub Snapshot {
+    """The poll endpoint. Cheap: no network, no LLM, just a graph read."""
+    has handle: str = "",
+        reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        if self.handle {
+            _member(s, self.handle).last_seen = time.time();
+        }
+        report _snapshot(s);
+    }
+}
+
+walker:pub Claim {
+    """Take ownership of a pane, creating it if this is the first claim."""
+    has path: str,
+        handle: str,
+        reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        _member(s, self.handle).last_seen = time.time();
+        p = _pane(s, self.path);
+        if p is None {
+            p = (s +>:Holds():+> Pane(
+                path=self.path,
+                owner=self.handle,
+                updated=time.time()
+            )) as Pane;
+        } elif p.owner and p.owner != self.handle {
+            report {"error": self.path + " is owned by " + p.owner};
+            disengage;
+        } else {
+            p.owner = self.handle;
+        }
+        _touch(s);
+        report {"pane": _pane_json(p), "version": s.version};
+    }
+}
+
+walker:pub Release {
+    """Give a pane back so someone else can pick it up."""
+    has path: str,
+        handle: str,
+        reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        p = _pane(s, self.path);
+        if p is None {
+            report {"error": "no such pane"};
+            disengage;
+        }
+        if p.owner == self.handle {
+            p.owner = "";
+            _touch(s);
+        }
+        report {"pane": _pane_json(p), "version": s.version};
+    }
+}
+
+walker:pub Advance {
+    """Walk ONE hop of the agent graph, then commit.
+
+    A walker's writes land in a single transaction, so a three-call orchestrator
+    inside one walker would only become visible to other browsers after the whole
+    run finished. One hop per spawn is what makes the run observable while it is
+    still going: the client keeps spawning `Advance` until `done`, and every hop
+    commits a `Step` node that the whole studio can see.
+
+    `dry` runs the same traversal with canned outputs and no model calls, so the
+    shared view can be demonstrated without an API key.
+    """
+    has path: str,
+        handle: str,
+        instruction: str = "",
+        dry: bool = False,
+        reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        _member(s, self.handle).last_seen = time.time();
+        p = _pane(s, self.path);
+        if p is None {
+            report {"error": "claim the pane first"};
+            disengage;
+        }
+        if p.owner != self.handle {
+            report {"error": self.path + " is owned by " + (p.owner or "nobody")};
+            disengage;
+        }
+
+        # Start a run, or pick up the one already in flight.
+        run = _latest_run(p);
+        if run is None or run.status in ["done", "failed"] {
+            if not self.instruction {
+                report {"error": "nothing in flight; send an instruction to start a run"};
+                disengage;
+            }
+            run = (p +>:Ran():+> AgentRun(
+                instruction=self.instruction,
+                author=self.handle,
+                status="planning",
+                started=time.time()
+            )) as AgentRun;
+            p.status = "generating";
+            _touch(s);
+            report {"run": _run_json(run), "done": False, "version": s.version};
+            disengage;
+        }
+
+        stage = _next_stage(run);
+        if stage == "" {
+            report {"run": _run_json(run), "done": True, "version": s.version};
+            disengage;
+        }
+
+        siblings = _siblings(s, self.path);
+        step = _open_step(run, stage);
+        run.status = stage;
+
+        if self.dry {
+            _touch(s);
+            time.sleep(1.6);
+            _close_step(step, "(dry) " + stage + " ok", "no model call");
+            _touch(s);
+            if stage == "reviewer" {
+                _finish_run(s, p, run, p.code, "dry run, no model calls");
+            }
+            report {"run": _run_json(run), "done": stage == "reviewer", "version": s.version};
+            disengage;
+        }
+
+        try {
+            if stage == "planner" {
+                plan = "";
+                for tok in plan_change(
+                    self.path, p.code, run.instruction, siblings, jac_primer()
+                ) {
+                    plan += tok;
+                }
+                _close_step(step, _first_line(plan), plan);
+            } elif stage == "coder" {
+                code = "";
+                for tok in write_code(
+                    self.path,
+                    p.code,
+                    run.instruction,
+                    _step_output(run, "planner"),
+                    siblings,
+                    jac_primer()
+                ) {
+                    code += tok;
+                }
+                _close_step(
+                    step,
+                    _first_line(_step_output(run, "planner")),
+                    _strip_fences(code)
+                );
+            } else {
+                out = _settle_reviewer(s, p, run, step, siblings);
+                report {"run": _run_json(run), "done": True, "version": s.version};
+                disengage;
+            }
+        } except Exception as e {
+            _fail_run(s, p, run, step, str(e));
+            report {"error": stage + " failed: " + str(e)};
+            disengage;
+        }
+
+        _touch(s);
+        report {"run": _run_json(run), "done": run.status == "done", "version": s.version};
+    }
+}
+
+# --- streaming the hop to the owner's browser -------------------------------
+#
+# Two phases, forced by a hard constraint: a `def:pub` that returns a Generator
+# has NO graph context while the generator is being iterated for SSE. Measured
+# inside a streamed generator, `root` is the null anchor (`0000...`) with zero
+# reachable nodes, so a streaming endpoint can neither read the pane nor write a
+# Step. What it can do is read the graph in its *outer* body, before handing back
+# the generator.
+#
+# So: `stream_hop` resolves everything up front, then streams model tokens with
+# no graph access at all, and the client posts the accumulated text back to
+# `CommitHop`, an ordinary walker that persists it in a proper transaction. The
+# model runs exactly once. If the browser disconnects mid-stream nothing is
+# committed, and the hop is simply retried, since `_next_stage` reads the graph
+# rather than any client state.
+
+def:pub stream_hop(path: str, handle: str) -> Generator {
+    def _err(msg: str) -> Generator[dict, None, None] {
+        yield {"k": "error", "m": msg};
+    }
+
+    def _plan(
+        pane_path: str, current: str, instruction: str, siblings: str, rules: str
+    ) -> Generator[dict, None, None] {
+        yield {"k": "start", "role": "planner"};
+        for tok in plan_change(pane_path, current, instruction, siblings, rules) {
+            yield {"k": "tok", "t": tok};
+        }
+        yield {"k": "end", "role": "planner"};
+    }
+
+    def _code(
+        pane_path: str,
+        current: str,
+        instruction: str,
+        plan: str,
+        siblings: str,
+        rules: str
+    ) -> Generator[dict, None, None] {
+        yield {"k": "start", "role": "coder"};
+        for tok in write_code(pane_path, current, instruction, plan, siblings, rules) {
+            yield {"k": "tok", "t": tok};
+        }
+        yield {"k": "end", "role": "coder"};
+    }
+
+    # everything below runs with graph context, before the generator is returned
+    s = _studio(root);
+    p = _pane(s, path);
+    if p is None {
+        report _err("no such pane");
+        return;
+    }
+    if p.owner != handle {
+        report _err(path + " is owned by " + (p.owner or "nobody"));
+        return;
+    }
+    run = _latest_run(p);
+    if run is None or run.status in ["done", "failed"] {
+        report _err("no run in flight");
+        return;
+    }
+    stage = _next_stage(run);
+    if stage == "planner" {
+        report _plan(
+            path, p.code, run.instruction, _siblings(s, path), jac_primer()
+        );
+        return;
+    }
+    if stage == "coder" {
+        report _code(
+            path,
+            p.code,
+            run.instruction,
+            _step_output(run, "planner"),
+            _siblings(s, path),
+            jac_primer()
+        );
+        return;
+    }
+    # the reviewer hop is the compile gate, not a stream: the client calls
+    # Advance for it
+    report _err("stage " + (stage or "done") + " is not streamable; call Advance");
+}
+
+walker:pub CommitHop {
+    """Persist a hop whose tokens were streamed to the owner's browser.
+
+    The text comes from the client because the streaming endpoint could not write
+    it (see `stream_hop`). That is not a new capability: only the pane's owner may
+    call this, and the same owner can already write the pane wholesale with
+    `Edit`. The compile gate still runs downstream, so nothing here is trusted
+    further than any hand edit would be.
+    """
+    has path: str,
+        handle: str,
+        role: str,
+        text: str,
+        ms: int = 0,
+        reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        _member(s, self.handle).last_seen = time.time();
+        p = _pane(s, self.path);
+        if p is None {
+            report {"error": "no such pane"};
+            disengage;
+        }
+        if p.owner != self.handle {
+            report {"error": self.path + " is owned by " + (p.owner or "nobody")};
+            disengage;
+        }
+        run = _latest_run(p);
+        if run is None or run.status in ["done", "failed"] {
+            report {"error": "no run in flight"};
+            disengage;
+        }
+        if _next_stage(run) != self.role {
+            report {"error": "expected hop " + _next_stage(run) + ", got " + self.role};
+            disengage;
+        }
+
+        step = _open_step(run, self.role);
+        run.status = self.role;
+        if self.role == "planner" {
+            _close_step(step, _first_line(self.text), self.text);
+        } else {
+            clean = _strip_fences(self.text);
+            _close_step(
+                step,
+                "wrote " + str(len(clean.split(chr(10)))) + " lines",
+                clean
+            );
+        }
+        # The hop was timed in the browser, since the tokens streamed there and
+        # this walker only sees the commit. Without this the trace would report
+        # the commit latency and claim a 13 second hop took 1ms.
+        if self.ms > 0 {
+            step.started = step.finished - (self.ms / 1000.0);
+        }
+        _touch(s);
+        report {"run": _run_json(run), "done": False, "version": s.version};
+    }
+}
+
+walker:pub Edit {
+    """Save a hand-typed edit -- the escape hatch when the agent is wrong."""
+    has path: str,
+        handle: str,
+        code: str,
+        reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        p = _pane(s, self.path);
+        if p is None or p.owner != self.handle {
+            report {"error": "you do not own " + self.path};
+            disengage;
+        }
+        p +>:History():+> Revision(
+            prompt="(manual edit)",
+            code=self.code,
+            author=self.handle,
+            ts=time.time()
+        );
+        p.code = self.code;
+        p.version += 1;
+        p.updated = time.time();
+        _touch(s);
+        report {"pane": _pane_json(p), "version": s.version};
+    }
+}
+
+walker:pub Assemble {
+    """Write every pane to disk and reboot the preview app."""
+    has reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        written = _write_preview(s);
+        status = _restart_preview();
+        _touch(s);
+        report {"written": written, "preview": status, "version": s.version};
+    }
+}
