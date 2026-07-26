@@ -729,7 +729,7 @@ def _first_line(text: str) -> str {
 # `Type is Unknown, cannot access attribute`, and that fabricated error was
 # pasted into the repair prompt. Missed errors: with the sibling absent, a real
 # cross-pane mistake was invisible. Measured, with the sibling present, jac
-# reports `error[E1030]: Type "Snip" has no attribute "title"` — the toolchain
+# reports `error[E1030]: Type "Snip" has no attribute "title"` , the toolchain
 # catches cross-pane type errors perfectly well, we were just not letting it.
 #
 # So: write every pane at its real path into a temp dir, overwrite the one under
