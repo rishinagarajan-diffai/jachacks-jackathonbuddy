@@ -16,6 +16,10 @@ Every user action is a walker. `version` on Studio is the poll cursor: the UI
 asks for a snapshot, compares versions, and repaints when it moves.
 """
 
+import re;
+import shutil;
+import tempfile;
+import hashlib;
 import time;
 import os;
 import subprocess;
@@ -382,9 +386,54 @@ def _conflicts_json(s: Studio) -> list[dict] {
     return out;
 }
 
+# Work that is happening RIGHT NOW in other panes, with the actual instruction
+# behind it.
+#
+# Declared symbols only describe what has already landed. Two agents that start
+# a minute apart both see an empty studio, both decide they need `node Item`,
+# and the collision is only discovered after both have committed. Passing the
+# in-flight instructions (and the planner's reasoning once hop one is done) lets
+# the second agent avoid the clash instead of the studio detecting it afterwards.
+def _in_flight(s: Studio, path: str) -> str {
+    rows: list[str] = [];
+    for p in [s ->:Holds:->] {
+        if p.path == path {
+            continue;
+        }
+        run = _latest_run(p);
+        if run is None or run.status in ["done", "failed"] {
+            continue;
+        }
+        rows.append(
+            "  " + p.path + "  (owner: " + (p.owner or "unclaimed")
+            + ", stage: " + run.status + ")"
+        );
+        rows.append('      they asked for: "' + run.instruction[:300] + '"');
+        plan = _step_output(run, "planner");
+        if plan {
+            rows.append("      their plan so far: " + plan[:400].replace(chr(10), " "));
+        }
+    }
+    if not rows {
+        return "";
+    }
+    return (
+        "AGENTS RUNNING RIGHT NOW IN OTHER PANES. Nothing below is committed yet,"
+        + chr(10)
+        + "so it will not appear in the declarations further down, and it may land"
+        + chr(10)
+        + "while you are still working:" + chr(10)
+        + chr(10).join(rows) + chr(10)
+        + "If your task needs the same declaration one of them is about to create,"
+        + chr(10)
+        + "do NOT declare it yourself. Either import it from their file once it"
+        + chr(10)
+        + "lands, or pick a name that is unambiguously yours." + chr(10) + chr(10)
+    );
+}
+
 # What one agent is told about everyone else's work: real interfaces, who owns
-# them, whether an agent is editing them right now, and the names it must not
-# redeclare.
+# them, what is in flight, and the names it must not redeclare.
 def _shared_context(s: Studio, path: str) -> str {
     blocks: list[str] = [];
     reserved: list[str] = [];
@@ -411,20 +460,26 @@ def _shared_context(s: Studio, path: str) -> str {
         }
         blocks.append(chr(10).join(rows));
     }
+    live = _in_flight(s, path);
     if not blocks {
+        if live {
+            return live + "(no other panes have committed anything yet)";
+        }
         return "(no other panes yet)";
     }
-    text = chr(10).join(blocks);
-    text += chr(10) + chr(10)
-        + "These names are already declared by the panes above. Do NOT redeclare "
-        + "any of them: importing is correct, redeclaring collides and one of the "
-        + "two will be silently dropped when the app is assembled. "
-        + ", ".join(reserved);
+    text = live + chr(10).join(blocks);
+    if reserved {
+        text += chr(10) + chr(10)
+            + "These names are already declared by the panes above. Do NOT redeclare "
+            + "any of them: importing is correct, redeclaring collides and one of the "
+            + "two will be silently dropped when the app is assembled. "
+            + ", ".join(reserved);
+    }
     return text;
 }
 
-# The live trace of one agent run:# The live trace of one agent run: the three nodes and where it is now. This is
-# read straight off the graph, so every browser sees the same in-flight state.
+# The live trace of one agent run: the three hops and where it is now. Read
+# straight off the graph, so every browser sees the same in-flight state.
 def _run_json(r: AgentRun) -> dict {
     steps: list[dict] = [];
     for st in [r ->:Did:->] {
@@ -455,8 +510,26 @@ def _latest_run(p: Pane) -> AgentRun | None {
 
 def _pane_json(p: Pane) -> dict {
     run = _latest_run(p);
+    # a hop that has been "running" for minutes is wedged, not slow: the longest
+    # real hop measured here is about 40 seconds
+    stalled = False;
+    # a pane marked generating with no run at all is wedged by definition: that
+    # state is only reachable if the run was lost or never opened
+    if p.status == "generating" and run is None {
+        stalled = True;
+    }
+    if p.status == "generating" and run is not None {
+        newest = run.started;
+        for st in [run ->:Did:->] {
+            if st.started > newest {
+                newest = st.started;
+            }
+        }
+        stalled = (time.time() - newest) > 180.0;
+    }
     return {
         "path": p.path,
+        "stalled": stalled,
         "code": p.code,
         "owner": p.owner,
         "status": p.status,
@@ -646,6 +719,177 @@ def _first_line(text: str) -> str {
     return "(no summary)";
 }
 
+# --- diagnostics ----------------------------------------------------------
+#
+# Checking happens against a MIRROR of the live canvas, not against preview/.
+#
+# preview/ holds whatever the last Assemble wrote, which is usually stale and
+# often empty, and checking there was wrong in both directions at once. Phantom
+# errors: a pane importing a sibling that had not been assembled yet reported
+# `Type is Unknown, cannot access attribute`, and that fabricated error was
+# pasted into the repair prompt. Missed errors: with the sibling absent, a real
+# cross-pane mistake was invisible. Measured, with the sibling present, jac
+# reports `error[E1030]: Type "Snip" has no attribute "title"` — the toolchain
+# catches cross-pane type errors perfectly well, we were just not letting it.
+#
+# So: write every pane at its real path into a temp dir, overwrite the one under
+# test with the candidate buffer, check there, delete it.
+glob CHECK_CACHE: dict = {};
+
+def _canvas_key(s: Studio, path: str, code: str) -> str {
+    parts: list[str] = [];
+    for p in [s ->:Holds:->] {
+        if p.path != path {
+            parts.append(p.path + "@" + str(p.version));
+        }
+    }
+    parts.sort();
+    blob = path + "|" + "|".join(parts) + "|" + code;
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest();
+}
+
+def _mirror(s: Studio, path: str, code: str) -> str {
+    workdir = tempfile.mkdtemp(prefix="vibegraph_check_");
+    try {
+        shutil.copyfile(
+            os.path.join(PREVIEW_DIR, "jac.toml"), os.path.join(workdir, "jac.toml")
+        );
+    } except OSError {
+        ;
+    }
+    written: list[str] = [];
+    for p in [s ->:Holds:->] {
+        body = code if p.path == path else p.code;
+        if not body.strip() {
+            continue;
+        }
+        target = os.path.join(workdir, p.path);
+        parent = os.path.dirname(target);
+        if parent {
+            os.makedirs(parent, exist_ok=True);
+        }
+        fh = open(target, "w");
+        fh.write(body);
+        fh.close();
+        written.append(p.path);
+    }
+    if path not in written {
+        target = os.path.join(workdir, path);
+        parent = os.path.dirname(target);
+        if parent {
+            os.makedirs(parent, exist_ok=True);
+        }
+        fh = open(target, "w");
+        fh.write(code);
+        fh.close();
+    }
+    return workdir;
+}
+
+# `jac check` prints a stable two-line shape per problem:
+#     ✖ Error: error[E0002]: Missing ';'
+#       --> broken.jac:3:5
+# Warnings are identical with `warning[W2003]`. Diagnostics from OTHER files in
+# the mirror are dropped, so a sibling's errors are never reported on your lines.
+def _diagnostics(s: Studio, path: str, code: str) -> list[dict] {
+    key = _canvas_key(s, path, code);
+    if key in CHECK_CACHE {
+        return CHECK_CACHE[key];
+    }
+
+    workdir = _mirror(s, path, code);
+    blob = "";
+    failed_to_run = "";
+    try {
+        done = subprocess.run(
+            ["jac", "check", path],
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            timeout=120
+        );
+        blob = done.stdout + done.stderr;
+    } except Exception as e {
+        failed_to_run = str(e);
+    }
+    try {
+        shutil.rmtree(workdir, ignore_errors=True);
+    } except OSError {
+        ;
+    }
+
+    # Fail CLOSED. A checker that did not run used to mean "no error[ substring",
+    # which meant "compiles clean", which let anything through the gate.
+    if failed_to_run {
+        return [{
+            "severity": "error",
+            "code": "CHK000",
+            "message": "the checker did not run: " + failed_to_run[:160],
+            "line": 0,
+            "col": 0
+        }];
+    }
+
+    base = os.path.basename(path);
+    out: list[dict] = [];
+    pending: dict = {};
+    mine = True;
+    for raw in blob.split(chr(10)) {
+        line = raw.strip();
+        head = "";
+        severity = "";
+        if "error[" in line {
+            severity = "error";
+            head = line.split("error[")[1];
+        } elif "warning[" in line {
+            severity = "warning";
+            head = line.split("warning[")[1];
+        }
+        if head {
+            if pending and mine {
+                out.append(pending);
+            }
+            code_id = head.split("]")[0];
+            message = "";
+            if "]:" in head {
+                message = head.split("]:", 1)[1].strip();
+            }
+            pending = {
+                "severity": severity,
+                "code": code_id,
+                "message": message,
+                "line": 0,
+                "col": 0
+            };
+            mine = True;
+            continue;
+        }
+        if line.startswith("-->") and pending {
+            where = line[3:].strip();
+            bits = where.split(":");
+            # a diagnostic in a sibling file belongs to its owner, not to you
+            mine = base in bits[0] or path in where;
+            if len(bits) >= 3 {
+                try {
+                    pending["line"] = int(bits[len(bits) - 2]);
+                    pending["col"] = int(bits[len(bits) - 1]);
+                } except ValueError {
+                    ;
+                }
+            }
+        }
+    }
+    if pending and mine {
+        out.append(pending);
+    }
+
+    if len(CHECK_CACHE) > 400 {
+        CHECK_CACHE.clear();
+    }
+    CHECK_CACHE[key] = out;
+    return out;
+}
+
 # --- the compiler as a reviewer -------------------------------------------
 #
 # An LLM reviewing its own unfamiliar-language output is not a check, it is a
@@ -654,43 +898,58 @@ def _first_line(text: str) -> str {
 # a dozen semicolon errors. `jac check` cannot hallucinate, so it is the gate,
 # and the LLM reviewer is demoted to advisory.
 
-# Empty string when the candidate compiles. Otherwise the diagnostics.
-def _compile_errors(path: str, code: str) -> str {
-    base = os.path.basename(path);
-    if not base.endswith(".jac") {
-        base = base + ".jac";
-    }
-    scratch = os.path.join(PREVIEW_DIR, "_check_" + base);
-    fh = open(scratch, "w");
-    fh.write(code);
-    fh.close();
-    try {
-        done = subprocess.run(
-            ["jac", "check", os.path.basename(scratch)],
-            cwd=PREVIEW_DIR,
-            capture_output=True,
-            text=True,
-            timeout=90
+# Two Jac syntax mistakes recur in model output no matter what the prompt says,
+# and both are mechanical enough to repair without guessing:
+#
+#   import from store { Item };   ->  import from store { Item }
+#       a selective import takes no trailing semicolon (E0030), while a plain
+#       `import time;` does. This one blocks cross-pane imports, which is exactly
+#       what an agent must write to avoid redeclaring another pane's type.
+#   node PricedItem : Item { }    ->  node PricedItem(Item) { }
+#       `: Base` is edge-endpoint syntax, valid only on an edge (E2027).
+#
+# Deterministic repair beats a prompt rule the model keeps missing. Only lines
+# that match unambiguously are touched; `edge E: Src --> Tgt {}` is left alone.
+def _normalize_jac(code: str) -> str {
+    out: list[str] = [];
+    for line in code.split(chr(10)) {
+        fixed = re.sub(
+            r"^(\s*import\s+from\s+[\w\.]+\s*\{[^}]*\})\s*;\s*$",
+            r"\1",
+            line
         );
-        blob = done.stdout + done.stderr;
-    } except Exception as e {
-        blob = "check did not run: " + str(e);
+        fixed = re.sub(
+            r"^(\s*)(node|obj|walker)\s+(\w+)\s*:\s*(\w+)\s*\{\s*$",
+            r"\1\2 \3(\4) {",
+            fixed
+        );
+        out.append(fixed);
     }
-    try {
-        os.remove(scratch);
-    } except OSError {
-        ;
-    }
-    if "error[" not in blob {
-        return "";
-    }
-    keep: list[str] = [];
-    for line in blob.split(chr(10)) {
-        if "error[" in line or line.strip().startswith("help:") {
-            keep.append(line.strip());
+    return chr(10).join(out);
+}
+
+def _clean_code(text: str) -> str {
+    return _normalize_jac(_strip_fences(text));
+}
+
+# Empty string when the candidate is fit to assemble, otherwise the reasons.
+#
+# Two warning codes are treated as blocking even though `jac check` exits 0 on
+# them, because both predict a pane that compiles and then dies at boot:
+#   W2001  name may be undefined
+#   W1100  module not found
+def _compile_errors(s: Studio, path: str, code: str) -> str {
+    blocking: list[str] = [];
+    for d in _diagnostics(s, path, code) {
+        fatal = str(d["severity"]) == "error" or str(d["code"]) in ["W2001", "W1100"];
+        if fatal {
+            blocking.append(
+                str(d["line"]) + ":" + str(d["col"]) + " "
+                + str(d["code"]) + ": " + str(d["message"])
+            );
         }
     }
-    return chr(10).join(keep[:8]);
+    return chr(10).join(blocking[:20]);
 }
 
 # The reviewer hop, shared by the streaming and non-streaming paths. `jac check`
@@ -707,7 +966,7 @@ def _settle_reviewer(
     # not the coder's "wrote 19 lines"
     note = _first_line(_step_output(run, "planner"));
 
-    errs = _compile_errors(p.path, draft_code);
+    errs = _compile_errors(s, p.path, draft_code);
     if not errs {
         _close_step(step, "jac check clean", draft_code);
         _finish_run(s, p, run, draft_code, note);
@@ -716,8 +975,8 @@ def _settle_reviewer(
     }
 
     verdict = review_code(p.path, draft_code, run.instruction, jac_primer());
-    fixed_code = _strip_fences(verdict.code);
-    if not _compile_errors(p.path, fixed_code) {
+    fixed_code = _clean_code(verdict.code);
+    if not _compile_errors(s, p.path, fixed_code) {
         _close_step(step, "reviewer fixed it, jac check clean", fixed_code);
         _finish_run(s, p, run, fixed_code, note + " (reviewer fixed)");
         _touch(s);
@@ -736,8 +995,8 @@ def _settle_reviewer(
     ) {
         repaired += tok;
     }
-    repaired = _strip_fences(repaired);
-    left = _compile_errors(p.path, repaired);
+    repaired = _clean_code(repaired);
+    left = _compile_errors(s, p.path, repaired);
     if not left {
         _close_step(step, "repaired from jac check output", repaired);
         _finish_run(s, p, run, repaired, note + " (repaired via jac check)");
@@ -808,7 +1067,7 @@ def _module_deps(code: str) -> list[str] {
 def _compiling_panes(s: Studio) -> list[Pane] {
     ok: list[Pane] = [];
     for p in [s ->:Holds:->] {
-        if p.code.strip() == "" or not _compile_errors(p.path, p.code) {
+        if p.code.strip() == "" or not _compile_errors(s, p.path, p.code) {
             ok.append(p);
         }
     }
@@ -1137,7 +1396,7 @@ walker:pub Advance {
                 _close_step(
                     step,
                     _first_line(_step_output(run, "planner")),
-                    _strip_fences(code)
+                    _clean_code(code)
                 );
             } else {
                 out = _settle_reviewer(s, p, run, step, siblings);
@@ -1277,13 +1536,23 @@ walker:pub CommitHop {
             report {"error": "expected hop " + _next_stage(run) + ", got " + self.role};
             disengage;
         }
+        # A stream that died mid-flight arrives here as an empty string. Committing
+        # it would blank the pane, and an empty pane compiles clean, so the run
+        # would report success while destroying the file.
+        if not self.text.strip() {
+            step = _open_step(run, self.role);
+            _fail_run(s, p, run, step, "the model returned nothing for the " + self.role
+                + " hop, so the pane was left untouched");
+            report {"error": "empty output from the " + self.role + " hop; pane unchanged"};
+            disengage;
+        }
 
         step = _open_step(run, self.role);
         run.status = self.role;
         if self.role == "planner" {
             _close_step(step, _first_line(self.text), self.text);
         } else {
-            clean = _strip_fences(self.text);
+            clean = _clean_code(self.text);
             _close_step(
                 step,
                 "wrote " + str(len(clean.split(chr(10)))) + " lines",
@@ -1448,6 +1717,119 @@ walker:pub Resolve {
             "losers": losers,
             "version": _cursor(s)
         };
+    }
+}
+
+walker:pub Check {
+    """Compile a buffer and return structured diagnostics.
+
+    Takes the code rather than reading the pane, so the editor can check what you
+    are typing instead of what you last saved. Read-only: it never touches the
+    pane. Runs in the preview directory so imports from sibling panes resolve.
+    """
+    has path: str,
+        code: str,
+        reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        diags = _diagnostics(s, self.path, self.code);
+        errors = 0;
+        warnings = 0;
+        for d in diags {
+            if d["severity"] == "error" {
+                errors += 1;
+            } else {
+                warnings += 1;
+            }
+        }
+        report {
+            "path": self.path,
+            "ok": errors == 0,
+            "errors": errors,
+            "warnings": warnings,
+            "diagnostics": diags
+        };
+    }
+}
+
+walker:pub Cancel {
+    """Unwedge a pane whose run died mid-flight.
+
+    A browser that closes during a streamed hop leaves the pane reading
+    "generating" with nothing coming, and until this existed the only cure was
+    wiping the graph.
+    """
+    has path: str,
+        handle: str,
+        reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        p = _pane(s, self.path);
+        if p is None {
+            report {"error": "no such pane"};
+            disengage;
+        }
+        if p.owner and p.owner != self.handle {
+            report {"error": self.path + " is owned by " + p.owner};
+            disengage;
+        }
+        run = _latest_run(p);
+        if run is not None and run.status not in ["done", "failed"] {
+            for st in [run ->:Did:->] {
+                if st.status == "running" {
+                    st.status = "failed";
+                    st.summary = "cancelled";
+                    st.finished = time.time();
+                }
+            }
+            run.status = "failed";
+            run.note = "cancelled by " + self.handle;
+            run.finished = time.time();
+        }
+        p.status = "idle";
+        report {"pane": _pane_json(p), "version": _cursor(s)};
+    }
+}
+
+walker:pub Drop {
+    """Remove a pane and everything hanging off it.
+
+    Boards accumulate: after an afternoon of demos the studio had nineteen panes
+    and the graph was unreadable. Deleting a node cascades its edges, so the
+    symbols, runs, steps and revisions go with it.
+    """
+    has path: str,
+        handle: str,
+        reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        p = _pane(s, self.path);
+        if p is None {
+            report {"error": "no such pane"};
+            disengage;
+        }
+        if p.owner and p.owner != self.handle {
+            report {"error": self.path + " is owned by " + p.owner};
+            disengage;
+        }
+        for sym in [p ->:Declares:->] {
+            del sym;
+        }
+        for rev in [p ->:History:->] {
+            del rev;
+        }
+        for run in [p ->:Ran:->] {
+            for st in [run ->:Did:->] {
+                del st;
+            }
+            del run;
+        }
+        del p;
+        _sync_conflicts(s);
+        report {"dropped": self.path, "version": _cursor(s)};
     }
 }
 

@@ -88,6 +88,7 @@
   input[type=text]:disabled { color: var(--dim); }
   textarea {
     width: 100%; min-height: 160px; resize: vertical;
+    white-space: pre; overflow-x: auto;   /* a wrapped line desyncs the gutter */
     background: #0c0e10; color: var(--fg); border: 0;
     border-top: 1px solid var(--line);
     padding: 9px 10px; font: 12px/1.6 var(--mono); outline: 0;
@@ -122,6 +123,37 @@
   }
   .cursor { color: var(--green); animation: blink 1s steps(1) infinite; }
   textarea.writing { color: var(--green); }
+
+  /* editor: a gutter beside the textarea, kept in sync by scroll and by line
+     count. Deliberately not a syntax highlighter: an overlay that has to stay
+     pixel-aligned with a textarea is the kind of thing that looks great until
+     someone types a tab. */
+  .edit { display: flex; align-items: stretch; border-top: 1px solid var(--line); }
+  .gutter {
+    flex: 0 0 auto; min-width: 42px; padding: 9px 8px 9px 10px;
+    background: #0a0c0e; color: #454b53; text-align: right;
+    font: 12px/1.6 var(--mono); overflow: hidden; user-select: none;
+    border-right: 1px solid var(--line);
+  }
+  .gutter i { display: block; font-style: normal; }
+  .gutter i.err { color: var(--red); font-weight: 600; }
+  .gutter i.warn { color: var(--yellow); }
+  .edit textarea { border-top: 0; }
+  .diags { border-top: 1px solid var(--line); background: #0b0d0f; font-size: 12px; }
+  .diags .d {
+    display: flex; gap: 10px; padding: 3px 10px; cursor: pointer;
+  }
+  .diags .d:hover { background: #141719; }
+  .diags .at { color: var(--cyan); min-width: 58px; }
+  .diags .code { color: var(--dim); min-width: 52px; }
+  .diags .msg { color: var(--fg); }
+  .diags .d.warn .code { color: var(--yellow); }
+  .diags .d.err .code { color: var(--red); }
+  .cstat { color: var(--dim); }
+  .cstat.ok { color: var(--green); }
+  .cstat.bad { color: var(--red); }
+  .cstat.run { color: var(--yellow); }
+  .stalled { color: var(--red); }
   .note b { color: var(--yellow); font-weight: 500; }
 
   /* buttons styled as bracketed terminal keys */
@@ -237,9 +269,18 @@ async function call(walker, body) {
   return out;
 }
 
+/* An error stays until the next successful action, not until the next poll.
+   Clearing it on every Snapshot made every failure a ~1.5s flash in the corner. */
+let lastError = null;
 function fail(e) {
-  document.getElementById("err").textContent = e ? "error: " + String(e.message || e) : "";
+  lastError = e ? "error: " + String(e.message || e) : null;
+  const el = document.getElementById("err");
+  el.textContent = lastError || "";
+  el.title = lastError ? "click to dismiss" : "";
 }
+document.addEventListener("click", ev => {
+  if (ev.target && ev.target.id === "err") fail(null);
+});
 
 function presence(members) {
   document.getElementById("presence").innerHTML = members.map(m =>
@@ -334,16 +375,22 @@ function paint(snap) {
   host.innerHTML = snap.panes.map(p => {
     const mine = p.owner === me;
     const busy = p.status === "generating";
+    const cs = compileStatus(p.path);
     return `<article class="pane ${mine ? "mine" : ""}" data-pane="${p.path}">
       <div class="bar">
         <span class="path">${p.path}</span>
         <span class="meta">${p.owner ? "@" + p.owner : "unclaimed"} v${p.version}${
           p.revisions ? " / " + p.revisions + " rev" : ""
         }${p.symbols ? " / " + p.symbols + " sym" : ""}</span>
-        ${busy ? '<span class="busy">agents working...</span>' : ""}
-        <button class="key" style="margin-left:auto" data-act="${mine ? "release" : "claim"}"
+        ${busy ? (p.stalled
+          ? `<span class="stalled">stalled</span>
+             <button class="key" data-act="cancel" data-path="${p.path}">cancel</button>`
+          : '<span class="busy">agents working...</span>') : ""}
+        <span class="cstat ${cs.cls}" style="margin-left:auto">${cs.text}</span>
+        <button class="key" data-act="${mine ? "release" : "claim"}"
                 data-path="${p.path}" ${!mine && p.owner ? "disabled" : ""}
                 >${mine ? "release" : p.owner ? "locked" : "claim"}</button>
+        ${mine ? `<button class="key" data-act="drop" data-path="${p.path}">drop</button>` : ""}
       </div>
       <div class="cmd">
         <span class="ps1">${mine ? "ship>" : "    >"}</span>
@@ -355,11 +402,16 @@ function paint(snap) {
       </div>
       ${trace(p)}
       ${p.note ? `<div class="note"># <b>${p.note}</b></div>` : ""}
-      <textarea data-path="${p.path}" ${mine ? "" : "readonly"} spellcheck="false"
-        placeholder="empty. prompt the agents above, or type Jac here.">${p.code}</textarea>
+      <div class="edit">
+        <div class="gutter" data-gutter="${p.path}"></div>
+        <textarea data-path="${p.path}" ${mine ? "" : "readonly"} spellcheck="false"
+          placeholder="empty. prompt the agents above, or type Jac here.">${p.code}</textarea>
+      </div>
+      <div class="diags" data-diags="${p.path}"></div>
       ${mine ? `<div class="cmd">
         <button class="key" data-act="dry" data-path="${p.path}"
           ${busy ? "disabled" : ""}>dry run</button>
+        <span class="meta">tab indents &middot; ctrl+s saves &middot; ctrl+enter ships</span>
         <button class="key" data-act="save" data-path="${p.path}"
           style="margin-left:auto">save edit</button></div>` : ""}
     </article>`;
@@ -384,6 +436,8 @@ function paint(snap) {
       try { back.setSelectionRange(caret, caret); } catch (e) { /* not selectable */ }
     }
   }
+
+  syncAll();
 
   document.getElementById("stpanes").textContent =
     snap.panes.length + (snap.panes.length === 1 ? " pane" : " panes");
@@ -422,6 +476,103 @@ async function probePreview() {
     );
   }
   pvUp = up;
+}
+
+/* ---- the compiler loop --------------------------------------------------
+   `jac check` costs about 580ms per invocation, so this is debounced on idle
+   rather than run per keystroke, and it checks the BUFFER rather than the saved
+   pane: the point of an online compiler is that you find out before you commit.
+   Results are cached per pane so a repaint does not lose them. */
+const diags = new Map();      // path -> {state, errors, warnings, list}
+const checkTimers = new Map();
+
+function compileStatus(path) {
+  const d = diags.get(path);
+  if (!d) return { cls: "", text: "" };
+  if (d.state === "checking") return { cls: "run", text: "checking" };
+  if (d.state === "failed") return { cls: "bad", text: "check failed" };
+  if (d.errors) return { cls: "bad", text: `${d.errors} error${d.errors > 1 ? "s" : ""}` };
+  if (d.warnings) return { cls: "", text: `${d.warnings} warning${d.warnings > 1 ? "s" : ""}` };
+  return { cls: "ok", text: "compiles" };
+}
+
+function lineCount(text) {
+  return Math.max(1, text.split(String.fromCharCode(10)).length);
+}
+
+/* Gutter and diagnostics are rendered imperatively after every repaint, from the
+   textarea's live value, so they follow unsaved edits. */
+function syncPane(path) {
+  const ta = document.querySelector(`textarea[data-path="${path}"]`);
+  const gut = document.querySelector(`[data-gutter="${path}"]`);
+  const box = document.querySelector(`[data-diags="${path}"]`);
+  if (!ta || !gut) return;
+  const d = diags.get(path);
+  const marks = new Map();
+  if (d && d.list) {
+    for (const item of d.list) {
+      const worst = marks.get(item.line);
+      if (!worst || item.severity === "error") marks.set(item.line, item.severity);
+    }
+  }
+  const n = lineCount(ta.value);
+  let html = "";
+  for (let i = 1; i <= n; i++) {
+    const mark = marks.get(i);
+    html += `<i class="${mark === "error" ? "err" : mark ? "warn" : ""}">${i}</i>`;
+  }
+  gut.innerHTML = html;
+  gut.scrollTop = ta.scrollTop;
+
+  if (box) {
+    if (!d || !d.list || !d.list.length) {
+      box.innerHTML = "";
+    } else {
+      box.innerHTML = d.list.slice(0, 12).map(item =>
+        `<div class="d ${item.severity === "error" ? "err" : "warn"}"
+              data-jump="${path}" data-line="${item.line}">
+           <span class="at">${item.line}:${item.col}</span>
+           <span class="code">${item.code}</span>
+           <span class="msg">${(item.message || "").replace(/</g, "&lt;")}</span>
+         </div>`).join("");
+    }
+  }
+}
+
+function syncAll() {
+  document.querySelectorAll("textarea[data-path]").forEach(ta => syncPane(ta.dataset.path));
+}
+
+async function checkNow(path) {
+  const ta = document.querySelector(`textarea[data-path="${path}"]`);
+  if (!ta) return;
+  const code = ta.value;
+  if (!code.trim()) {
+    diags.set(path, { state: "done", errors: 0, warnings: 0, list: [] });
+    syncPane(path);
+    return;
+  }
+  const prev = diags.get(path) || {};
+  diags.set(path, { ...prev, state: "checking" });
+  const st = document.querySelector(`article[data-pane="${path}"] .cstat`);
+  if (st) { st.className = "cstat run"; st.textContent = "checking"; }
+  try {
+    const out = await call("Check", { path, code });
+    diags.set(path, {
+      state: "done", errors: out.errors, warnings: out.warnings,
+      list: out.diagnostics || [],
+    });
+  } catch (e) {
+    diags.set(path, { state: "failed", errors: 0, warnings: 0, list: [] });
+  }
+  const cs = compileStatus(path);
+  if (st) { st.className = "cstat " + cs.cls; st.textContent = cs.text; }
+  syncPane(path);
+}
+
+function scheduleCheck(path) {
+  clearTimeout(checkTimers.get(path));
+  checkTimers.set(path, setTimeout(() => checkNow(path), 700));
 }
 
 /* Each hop of the agent graph is its own request, and the two long hops stream.
@@ -510,6 +661,15 @@ async function drive(path, instruction, dry) {
       const ui = box ? hopRow(box, role) : null;
       const t0 = Date.now();
       let text = "", toks = 0, failed = null;
+      /* The model endpoint cold starts in ~4 minutes. Without this the pane says
+         "starting" and nothing else for the whole of it, which reads as a hang. */
+      const waiting = setInterval(() => {
+        if (toks || !ui) return;
+        const secs = Math.round((Date.now() - t0) / 1000);
+        ui.stat.textContent = secs > 20
+          ? `${secs}s, no tokens yet: the model endpoint may be cold starting (up to ~4 min)`
+          : `${secs}s, waiting for first token`;
+      }, 1000);
 
       if (role === "coder" && ta) {
         ta.value = "";
@@ -526,6 +686,7 @@ async function drive(path, instruction, dry) {
         if (role === "coder" && ta) {
           ta.value = text;
           ta.scrollTop = ta.scrollHeight;
+          syncPane(path);          // keep the line numbers honest while it types
         } else if (ui) {
           ui.body.innerHTML =
             text.replace(/</g, "&lt;") + '<span class="cursor">&#9608;</span>';
@@ -533,8 +694,13 @@ async function drive(path, instruction, dry) {
         }
       });
 
+      clearInterval(waiting);
       if (ta) ta.classList.remove("writing");
       if (failed) { fail(new Error(failed)); return; }
+      if (!text.trim()) {
+        fail(new Error(`the ${role} hop returned nothing; pane left untouched`));
+        return;
+      }
       if (ui) {
         ui.row.classList.add("finished");
         ui.row.querySelector(".dot").textContent = "ok";
@@ -569,11 +735,22 @@ async function drive(path, instruction, dry) {
     streaming = null;
     dirty.delete(path);
     await refresh(true);
+    checkNow(path);   // the agents just rewrote it; say whether it compiles
   }
 }
 
 async function refresh(force) {
-  if (streaming) return;   // tokens on screen are newer than any snapshot
+  if (streaming) {
+    /* Do not repaint over the live tokens, but do keep presence and the status
+       line current: holding the whole refresh made the streaming user appear to
+       go offline to everyone else for the length of the hop. */
+    try {
+      const snap = await call("Snapshot", { handle: me || "" });
+      presence(snap.members);
+      window.__snap = snap;
+    } catch (e) { /* transient */ }
+    return;
+  }
   try {
     const snap = await call("Snapshot", { handle: me || "" });
     if (force || snap.version !== seen || snap.panes.some(p => p.status === "generating")) {
@@ -582,7 +759,6 @@ async function refresh(force) {
       pace(snap);
       document.getElementById("pvnote").textContent = snap.preview.replace("http://", "");
     }
-    fail(null);
   } catch (e) { fail(e); }
 }
 
@@ -626,7 +802,14 @@ document.getElementById("assemble").onclick = async () => {
   try {
     previewEmpty('<span class="g">$</span> jac start main.jac --port 8001\nassembling panes and booting...');
     pvUp = false;
-    await call("Assemble", {});
+    const out = await call("Assemble", {});
+    const written = (out.written || []).filter(f => f.indexOf("generated") === -1);
+    const all = ((window.__snap || {}).panes || []).map(p => p.path);
+    const skipped = all.filter(f => written.indexOf(f) === -1);
+    if (skipped.length) {
+      fail(new Error(`assembled ${written.length} panes, EXCLUDED ${skipped.join(", ")}`
+        + " (they do not compile, or import something that does not)"));
+    }
     await refresh(true);
     for (const wait of [1500, 3000, 5000, 8000]) {
       setTimeout(probePreview, wait);
@@ -683,10 +866,23 @@ document.addEventListener("click", async ev => {
       drive(path, "dry run: add an endpoint", true);
       return;
     }
+    if (b.dataset.act === "cancel") {
+      await call("Cancel", { path, handle: me });
+      await refresh(true);
+      return;
+    }
+    if (b.dataset.act === "drop") {
+      if (!confirm(`Drop ${path} and its history? This cannot be undone.`)) return;
+      await call("Drop", { path, handle: me });
+      diags.delete(path);
+      await refresh(true);
+      return;
+    }
     if (b.dataset.act === "save") {
       const code = document.querySelector(`textarea[data-path="${path}"]`).value;
       await call("Edit", { path, handle: me, code });
       dirty.delete(path);
+      checkNow(path);
     }
     if (b.dataset.act === "prompt") {
       const box = document.querySelector(`input[data-prompt="${path}"]`);
@@ -702,7 +898,99 @@ document.addEventListener("click", async ev => {
 
 document.addEventListener("input", ev => {
   const t = ev.target;
-  if (t && t.tagName === "TEXTAREA" && t.dataset.path) dirty.add(t.dataset.path);
+  if (t && t.tagName === "TEXTAREA" && t.dataset.path) {
+    dirty.add(t.dataset.path);
+    syncPane(t.dataset.path);
+    scheduleCheck(t.dataset.path);
+  }
+});
+
+/* Keep the gutter aligned while scrolling the editor. */
+document.addEventListener("scroll", ev => {
+  const t = ev.target;
+  if (t && t.tagName === "TEXTAREA" && t.dataset.path) {
+    const gut = document.querySelector(`[data-gutter="${t.dataset.path}"]`);
+    if (gut) gut.scrollTop = t.scrollTop;
+  }
+}, true);
+
+/* Clicking a diagnostic puts the caret on that line. */
+document.addEventListener("click", ev => {
+  const row = ev.target.closest("[data-jump]");
+  if (!row) return;
+  const ta = document.querySelector(`textarea[data-path="${row.dataset.jump}"]`);
+  if (!ta) return;
+  const NL = String.fromCharCode(10);
+  const lines = ta.value.split(NL);
+  const want = Math.max(1, parseInt(row.dataset.line, 10) || 1);
+  let at = 0;
+  for (let i = 0; i < want - 1 && i < lines.length; i++) at += lines[i].length + 1;
+  ta.focus();
+  ta.setSelectionRange(at, at + (lines[want - 1] || "").length);
+});
+
+/* Editing keys a code editor is expected to have. A textarea does none of these
+   by default: Tab moves focus out of the field, and Enter loses indentation. */
+document.addEventListener("keydown", ev => {
+  const t = ev.target;
+  if (!t || t.tagName !== "TEXTAREA" || !t.dataset.path) return;
+  const path = t.dataset.path;
+  const NL = String.fromCharCode(10);
+
+  /* insertText keeps the browser's own undo history. Assigning .value, which is
+     the obvious way to do this, silently kills Cmd+Z for the rest of the session. */
+  const typeIn = (text) => {
+    if (!document.execCommand || !document.execCommand("insertText", false, text)) {
+      const a = t.selectionStart, b = t.selectionEnd;
+      t.value = t.value.slice(0, a) + text + t.value.slice(b);
+      t.setSelectionRange(a + text.length, a + text.length);
+    }
+    dirty.add(path); syncPane(path); scheduleCheck(path);
+  };
+
+  if (ev.key === "Tab") {
+    ev.preventDefault();
+    const a = t.selectionStart, b = t.selectionEnd;
+    const NLc = String.fromCharCode(10);
+    if (a !== b && t.value.slice(a, b).includes(NLc)) {
+      // indent or outdent a block instead of replacing it
+      const from = t.value.lastIndexOf(NLc, a - 1) + 1;
+      const block = t.value.slice(from, b);
+      const shifted = ev.shiftKey
+        ? block.split(NLc).map(l => l.replace(/^ {1,4}/, "")).join(NLc)
+        : block.split(NLc).map(l => (l ? "    " + l : l)).join(NLc);
+      t.setSelectionRange(from, b);
+      typeIn(shifted);
+      t.setSelectionRange(from, from + shifted.length);
+      return;
+    }
+    typeIn("    ");
+    return;
+  }
+
+  if (ev.key === "Enter" && !ev.metaKey && !ev.ctrlKey) {
+    const a = t.selectionStart;
+    const before = t.value.slice(0, a);
+    const line = before.slice(before.lastIndexOf(NL) + 1);
+    const indent = (line.match(/^[ ]*/) || [""])[0];
+    const deeper = line.trimEnd().endsWith("{") ? "    " : "";
+    ev.preventDefault();
+    typeIn(NL + indent + deeper);
+    return;
+  }
+
+  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === "s") {
+    ev.preventDefault();
+    const btn = document.querySelector(`button[data-act="save"][data-path="${path}"]`);
+    if (btn) btn.click();
+    return;
+  }
+
+  if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+    ev.preventDefault();
+    const box = document.querySelector(`input[data-prompt="${path}"]`);
+    if (box) box.focus();
+  }
 });
 
 document.addEventListener("keydown", ev => {

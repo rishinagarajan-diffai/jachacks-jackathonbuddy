@@ -92,7 +92,23 @@ file: other people own the sibling files.""";
 sem plan_change.path = "The file this pane owns, e.g. 'api/feed.jac'.";
 sem plan_change.current = "Current contents of the file. Empty if it does not exist yet.";
 sem plan_change.request = "What the pane's owner asked for, in their words.";
-sem plan_change.siblings = "The other panes in the studio: their paths and what they define. Do not edit them; stay compatible with them.";
+sem plan_change.siblings = """The rest of the studio. Three parts, all of which matter:
+first, any agents running RIGHT NOW in other panes, with the instruction they were
+given and their plan so far; second, what each other pane has already declared;
+third, the names that are therefore taken.
+
+You are one of several people building one app at the same time. If another agent
+is already mid-run on the thing you need, do not declare it a second time: say in
+your plan that you will import it from their file. Redeclaring a name that another
+pane owns means one of the two is silently dropped when the app is assembled. Never
+edit another pane; you only control your own file.
+
+Importing another pane's type binds you to the fields it actually has, which are
+listed for you. You cannot add a field to someone else's type from your file. If
+your task needs a field their type does not have, do NOT import it and use the
+missing field anyway: that fails to compile. Either declare your own type with a
+name nobody has taken and put the field there, or restrict yourself to the fields
+that exist. Say which of the two you chose, and why, in your plan.""";
 sem plan_change.rules = """The authoritative Jac language reference, taken from the installed toolchain.
 Jac is not Python and not JSX. Follow this reference exactly and prefer it over any
 habit from another language: it describes the compiler that will reject your output.""";
@@ -129,7 +145,10 @@ sem write_code.path = "The file being written.";
 sem write_code.current = "Current contents, to edit rather than replace wholesale where sensible.";
 sem write_code.request = "What the owner asked for, in their words.";
 sem write_code.plan = "The planner's reasoning, read back off the graph.";
-sem write_code.siblings = "The other panes. Import from them rather than duplicating their definitions.";
+sem write_code.siblings = """The rest of the studio: agents running right now with their instructions, what
+each other pane has declared, and the names already taken. Import from them rather
+than duplicating their definitions, and remember `import from mod { Name }` takes
+no trailing semicolon.""";
 sem write_code.rules = """The authoritative Jac language reference, taken from the installed toolchain.
 Jac is not Python and not JSX. Follow this reference exactly and prefer it over any
 habit from another language: it describes the compiler that will reject your output.""";

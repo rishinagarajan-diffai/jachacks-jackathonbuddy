@@ -310,11 +310,19 @@ harmless (it costs input tokens and nothing else).
   yourself; `Assemble` then stops generating it.
 - **Editing a node schema invalidates persisted data.** After changing a `node`
   in `main.sv.jac`, `rm -rf .jac/data` or the server 500s on stale anchors.
-- **`jac check` is a syntax and type gate, not a correctness proof.** A generated
-  pane can compile and still fail at runtime: one asked for a feed of
-  `{title, url}` and reused a sibling's `Snip` node, which has no `title`, so it
-  passed the gate and then raised `'Snip' object has no attribute 'title'` on
-  the first call. Cross-pane semantics are still on the humans.
+- **Checking happens against a mirror of the live canvas, not against
+  `preview/`.** This was wrong in both directions for a while and the note here
+  used to blame the toolchain for it. Checking in `preview/` (which holds the
+  last *assembled* snapshot, often empty) invented phantom errors for a pane
+  importing an unassembled sibling, and hid real ones. jac catches cross-pane
+  type errors perfectly well when the sibling is on disk: with `store.jac`
+  present, `item.price` against a `node Item` that only has `name` reports
+  `error[E1030]: Type "Item" has no attribute "price"`. `_mirror` now writes
+  every pane at its real path into a temp dir before checking.
+- **The gate fails closed and blocks on two warnings.** A checker that could not
+  run used to mean "no `error[` in the output", which meant "compiles clean".
+  `W2001` (name may be undefined) and `W1100` (module not found) also block,
+  because `jac check` exits 0 on both and each predicts a pane that dies at boot.
 - **Only `Join` may create a profile.** `Snapshot` and `Advance` used to call the
   get-or-create helper just to refresh presence, which put an edge write on the
   shared Studio inside the polling path and inside 30 second hops: the same
