@@ -689,6 +689,7 @@ def _finish_run(s: Studio, p: Pane, r: AgentRun, code: str, note: str) {
     p.updated = time.time();
     _reindex(p);
     _sync_conflicts(s);
+    _recheck_dependents(s, p);
 }
 
 # Streamed output is raw text, so it can arrive wrapped in a markdown fence no
@@ -952,8 +953,108 @@ def _compile_errors(s: Studio, path: str, code: str) -> str {
     return chr(10).join(blocking[:20]);
 }
 
-# The reviewer hop, shared by the streaming and non-streaming paths. `jac check`
-# is the gate; the model only gets a say when the draft is already broken.
+# The names another pane owns, phrased as a hard constraint for the coder.
+#
+# The same list is in the shared context the planner sees, but buried at the end
+# of a long block, and telling the coder after the fact costs a repair round
+# trip: measured, two runs in three exhausted their repairs on a collision and
+# reverted, so the second user got nothing. Putting it at the top of the coder's
+# own instruction is what turns "usually avoids the clash" into "cannot make it".
+def _forbidden(s: Studio, p: Pane) -> str {
+    owned: list[str] = [];
+    for other in [s ->:Holds:->] {
+        if other.path == p.path {
+            continue;
+        }
+        module = other.path.removesuffix(".jac").replace("/", ".");
+        for sym in [other ->:Declares:->] {
+            owned.append(sym.name + " (declared by " + other.path
+                + ", import it with `import from " + module + " { " + sym.name + " }`)");
+        }
+    }
+    if not owned {
+        return "";
+    }
+    return (
+        chr(10) + chr(10)
+        + "HARD CONSTRAINT. These names belong to other people's panes. Declaring "
+        + "any of them here is an error that will be rejected: " + chr(10)
+        + "  " + (chr(10) + "  ").join(owned[:20]) + chr(10)
+        + "If you need something one of them does not provide, declare your own "
+        + "type under a name that appears nowhere above."
+    );
+}
+
+# When a pane changes, anything importing it can break without touching a key.
+# The gate can legitimately tell pane A to import a symbol from pane B, and B's
+# next run can then rename that symbol away, leaving A importing something that
+# no longer exists. Assemble would eventually exclude A, but by then the person
+# who broke it has moved on. Re-check the dependents immediately and say so on
+# the pane that is now broken.
+def _recheck_dependents(s: Studio, changed: Pane) -> list[str] {
+    module = changed.path.removesuffix(".jac").replace("/", ".");
+    hurt: list[str] = [];
+    for other in [s ->:Holds:->] {
+        if other.path == changed.path or not other.code.strip() {
+            continue;
+        }
+        if module not in _module_deps(other.code) {
+            continue;
+        }
+        errs = _compile_errors(s, other.path, other.code);
+        if errs {
+            hurt.append(other.path);
+            other.note = "broken by a change in " + changed.path + ": " + errs[:160];
+        }
+    }
+    return hurt;
+}
+
+# A name another pane already owns is treated exactly like a compile error,
+# because being told about it in the prompt is only advice and the model takes it
+# most of the time, not every time. Measured: told about an in-flight `Widget1`,
+# the coder still redeclared it. Deterministic detection plus a forced retry is
+# what makes "do not step on each other" a property rather than a tendency.
+def _collision_errors(s: Studio, p: Pane, code: str) -> str {
+    owners: dict = {};
+    for other in [s ->:Holds:->] {
+        if other.path == p.path {
+            continue;
+        }
+        for sym in [other ->:Declares:->] {
+            if sym.name not in owners {
+                owners[sym.name] = other.path;
+            }
+        }
+    }
+    problems: list[str] = [];
+    for d in _parse_decls(code) {
+        name = str(d["name"]);
+        if name in owners {
+            home = str(owners[name]);
+            module = home.removesuffix(".jac").replace("/", ".");
+            problems.append(
+                "COLLISION: the name `" + name + "` is already declared by "
+                + home + ", which you do not own. Delete your declaration of `"
+                + name + "` and write `import from " + module + " { " + name
+                + " }` instead, with no trailing semicolon. If you need a field "
+                + "that their type does not have, declare your own type under a "
+                + "different name and put it there."
+            );
+        }
+    }
+    return chr(10).join(problems[:6]);
+}
+
+# The reviewer hop, shared by the streaming and non-streaming paths.
+#
+# `jac check` is the gate; the model only gets a say when the draft is already
+# broken. The loop repairs with real diagnostics (line, column, code, message)
+# and, crucially, NEVER commits code that does not compile: if every attempt
+# fails the pane keeps the last version that did compile. A run can fail, but it
+# cannot leave a teammate holding a broken file.
+glob REPAIR_ATTEMPTS: int = 2;
+
 def _settle_reviewer(
     s: Studio,
     p: Pane,
@@ -961,55 +1062,98 @@ def _settle_reviewer(
     step: Step,
     siblings: str
 ) -> dict {
-    draft_code = _step_output(run, "coder");
-    # the planner's opening line is what the pane owner wants to read later,
-    # not the coder's "wrote 19 lines"
+    candidate = _step_output(run, "coder");
     note = _first_line(_step_output(run, "planner"));
 
-    errs = _compile_errors(s, p.path, draft_code);
+    errs = _compile_errors(s, p.path, candidate);
+    clash = _collision_errors(s, p, candidate);
+    if clash {
+        errs = (errs + chr(10) + clash) if errs else clash;
+    }
     if not errs {
-        _close_step(step, "jac check clean", draft_code);
-        _finish_run(s, p, run, draft_code, note);
+        _close_step(step, "jac check clean", candidate);
+        _finish_run(s, p, run, candidate, note);
         _touch(s);
         return {"summary": "jac check clean", "compiled": True};
     }
 
-    verdict = review_code(p.path, draft_code, run.instruction, jac_primer());
-    fixed_code = _clean_code(verdict.code);
-    if not _compile_errors(s, p.path, fixed_code) {
-        _close_step(step, "reviewer fixed it, jac check clean", fixed_code);
-        _finish_run(s, p, run, fixed_code, note + " (reviewer fixed)");
+    # the reviewer's rewrite counts only if the compiler agrees
+    verdict = review_code(p.path, candidate, run.instruction, jac_primer());
+    fixed = _clean_code(verdict.code);
+    if fixed.strip() and not _compile_errors(s, p.path, fixed)
+            and not _collision_errors(s, p, fixed) {
+        _close_step(step, "reviewer fixed it, jac check clean", fixed);
+        _finish_run(s, p, run, fixed, note + " (reviewer fixed)");
         _touch(s);
         return {"summary": "reviewer fixed it, jac check clean", "compiled": True};
     }
 
-    repaired = "";
-    for tok in write_code(
-        p.path,
-        draft_code,
-        run.instruction + chr(10) + "The code does not compile. Fix exactly these errors "
-        + "from `jac check` and change nothing else:" + chr(10) + errs,
-        _step_output(run, "planner"),
-        siblings,
-        jac_primer()
-    ) {
-        repaired += tok;
+    # then hand the coder the actual diagnostics, more than once
+    attempt = 0;
+    best = candidate;
+    while attempt < REPAIR_ATTEMPTS {
+        attempt += 1;
+        repaired = "";
+        try {
+            for tok in write_code(
+                p.path,
+                best,
+                "Rewrite the file below so that these problems are gone, changing "
+                + "nothing else. Errors are reported as line:column code: message."
+                + chr(10) + errs + chr(10) + chr(10)
+                + "For context, the file was originally written for this request: "
+                + run.instruction + _forbidden(s, p),
+                _step_output(run, "planner"),
+                siblings,
+                jac_primer()
+            ) {
+                repaired += tok;
+            }
+        } except Exception as e {
+            _close_step(step, "repair attempt failed: " + str(e)[:120], best);
+            _revert_run(s, p, run, "the model failed during repair: " + str(e)[:120]);
+            return {"summary": "repair attempt failed", "compiled": False};
+        }
+        repaired = _clean_code(repaired);
+        if not repaired.strip() {
+            continue;
+        }
+        left = _compile_errors(s, p.path, repaired);
+        clash_left = _collision_errors(s, p, repaired);
+        if clash_left {
+            left = (left + chr(10) + clash_left) if left else clash_left;
+        }
+        if not left {
+            _close_step(
+                step, "repaired from jac check output on attempt " + str(attempt), repaired
+            );
+            _finish_run(s, p, run, repaired, note + " (repaired via jac check)");
+            _touch(s);
+            return {"summary": "repaired from jac check output", "compiled": True};
+        }
+        best = repaired;
+        errs = left;
     }
-    repaired = _clean_code(repaired);
-    left = _compile_errors(s, p.path, repaired);
-    if not left {
-        _close_step(step, "repaired from jac check output", repaired);
-        _finish_run(s, p, run, repaired, note + " (repaired via jac check)");
-        _touch(s);
-        return {"summary": "repaired from jac check output", "compiled": True};
-    }
-    _close_step(step, "still failing jac check: " + left[:160], repaired);
-    _finish_run(
-        s, p, run, repaired,
-        note + " (WARNING: does not compile, excluded from assemble)"
+
+    # Out of attempts. The pane keeps whatever last compiled: shipping a broken
+    # file would poison the shared canvas and everyone else's assemble.
+    _close_step(step, "gave up after " + str(REPAIR_ATTEMPTS) + " repairs: " + errs[:120], best);
+    _revert_run(
+        s, p, run,
+        "could not produce code that compiles, so " + p.path + " was left unchanged. "
+        + "Last errors: " + errs[:200]
     );
+    return {"summary": "did not compile, pane left unchanged", "compiled": False};
+}
+
+# Abandon a run without touching the pane's code.
+def _revert_run(s: Studio, p: Pane, r: AgentRun, why: str) {
+    r.status = "failed";
+    r.note = why;
+    r.finished = time.time();
+    p.status = "idle";
+    p.note = why;
     _touch(s);
-    return {"summary": "still failing jac check", "compiled": False};
 }
 
 # --- preview: write the canvas to disk and (re)boot the assembled app -----
@@ -1386,7 +1530,7 @@ walker:pub Advance {
                 for tok in write_code(
                     self.path,
                     p.code,
-                    run.instruction,
+                    run.instruction + _forbidden(s, p),
                     _step_output(run, "planner"),
                     siblings,
                     jac_primer()
@@ -1487,7 +1631,7 @@ def:pub stream_hop(path: str, handle: str) -> Generator {
         report _code(
             path,
             p.code,
-            run.instruction,
+            run.instruction + _forbidden(s, p),
             _step_output(run, "planner"),
             _shared_context(s, path),
             jac_primer()
@@ -1595,6 +1739,7 @@ walker:pub Edit {
         p.updated = time.time();
         _reindex(p);
         _sync_conflicts(s);
+        _recheck_dependents(s, p);
         _touch(s);
         report {"pane": _pane_json(p), "version": _cursor(s)};
     }

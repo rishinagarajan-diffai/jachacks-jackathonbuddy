@@ -174,6 +174,16 @@
     padding: 5px 10px; background: var(--pane); border-bottom: 1px solid var(--line); font-size: 12px;
   }
   iframe { width: 100%; height: 100%; border: 0; background: #fff; display: none; }
+  #runner { padding: 10px 12px; overflow-y: auto; font-size: 12px; }
+  #runner .ep { display: flex; align-items: baseline; gap: 8px; padding: 3px 0; }
+  #runner .verb { color: var(--magenta); min-width: 64px; }
+  #runner .name { color: var(--cyan); }
+  #runner .out {
+    white-space: pre-wrap; word-break: break-word; color: var(--fg);
+    background: #0b0d0f; border-left: 2px solid var(--line);
+    margin: 2px 0 8px 12px; padding: 6px 8px;
+  }
+  #runner .hint { color: var(--dim); padding-bottom: 8px; }
   #pvempty { padding: 14px 12px; color: var(--dim); white-space: pre-wrap; }
   #pvempty .g { color: var(--green); } #pvempty .y { color: var(--yellow); }
 
@@ -224,6 +234,7 @@
       <button class="key" id="reload">reload</button>
     </div>
     <div id="pvempty"></div>
+    <div id="runner" style="display:none"></div>
     <iframe id="pv" src="about:blank"></iframe>
   </aside>
 </main>
@@ -319,6 +330,67 @@ function trace(p) {
   </div>`;
 }
 
+/* Replace only what changed. A pane that is being typed into is left alone
+   entirely: React-less diffing at the granularity that matters here, which is
+   the pane, because re-creating a <textarea> is what destroys undo. */
+const paneSig = new Map();
+
+function editing(path) {
+  const ta = document.querySelector(`textarea[data-path="${path}"]`);
+  return ta && (dirty.has(path) || document.activeElement === ta);
+}
+
+function patchLive(path, p) {
+  // the few things that must stay current even while you type
+  const art = document.querySelector(`article[data-pane="${path}"]`);
+  if (!art) return;
+  const meta = art.querySelector(".meta");
+  if (meta) {
+    meta.textContent = `${p.owner ? "@" + p.owner : "unclaimed"} v${p.version}`
+      + (p.revisions ? ` / ${p.revisions} rev` : "")
+      + (p.symbols ? ` / ${p.symbols} sym` : "");
+  }
+}
+
+function reconcile(host, panes, bodies, html) {
+  const wanted = panes.map(p => p.path);
+
+  // drop panes that no longer exist
+  host.querySelectorAll("article[data-pane]").forEach(el => {
+    if (!wanted.includes(el.dataset.pane)) {
+      paneSig.delete(el.dataset.pane);
+      el.remove();
+    }
+  });
+
+  panes.forEach((p, i) => {
+    const path = p.path;
+    const markup = html.get(path);
+    let el = host.querySelector(`article[data-pane="${path}"]`);
+
+    if (el && editing(path)) {
+      patchLive(path, p);              // never re-render under someone's cursor
+    } else if (!el) {
+      const holder = document.createElement("div");
+      holder.innerHTML = markup;
+      el = holder.firstElementChild;
+      host.appendChild(el);
+      paneSig.set(path, markup);
+    } else if (paneSig.get(path) !== markup) {
+      const holder = document.createElement("div");
+      holder.innerHTML = markup;
+      const fresh = holder.firstElementChild;
+      el.replaceWith(fresh);
+      el = fresh;
+      paneSig.set(path, markup);
+    }
+
+    // keep document order matching the graph order
+    const at = host.children[i];
+    if (at !== el) host.insertBefore(el, at || null);
+  });
+}
+
 function paint(snap) {
   window.__snap = snap;
   presence(snap.members);
@@ -372,11 +444,12 @@ function paint(snap) {
     if (dirty.has(el.dataset.path)) edits[el.dataset.path] = el.value;
   });
 
-  host.innerHTML = snap.panes.map(p => {
+  const html = new Map();
+  const bodies = snap.panes.map(p => {
     const mine = p.owner === me;
     const busy = p.status === "generating";
     const cs = compileStatus(p.path);
-    return `<article class="pane ${mine ? "mine" : ""}" data-pane="${p.path}">
+    const markup = `<article class="pane ${mine ? "mine" : ""}" data-pane="${p.path}">
       <div class="bar">
         <span class="path">${p.path}</span>
         <span class="meta">${p.owner ? "@" + p.owner : "unclaimed"} v${p.version}${
@@ -415,9 +488,17 @@ function paint(snap) {
         <button class="key" data-act="save" data-path="${p.path}"
           style="margin-left:auto">save edit</button></div>` : ""}
     </article>`;
-  }).join("") || `<div class="note" style="padding:14px 12px">
+    html.set(p.path, markup);
+    return markup;
+  });
+
+  if (!snap.panes.length) {
+    host.innerHTML = `<div class="note" style="padding:14px 12px">
       no panes yet. hit <b>[+ pane]</b> in the status bar to claim a file.
     </div>`;
+  } else {
+    reconcile(host, snap.panes, bodies, html);
+  }
 
   Object.keys(prompts).forEach(path => {
     const el = host.querySelector(`input[data-prompt="${path}"]`);
@@ -446,8 +527,64 @@ function paint(snap) {
 
 /* The preview app only exists after Assemble boots it, so probe it and show a
    terminal-style placeholder instead of the browser's own connection error. */
+/* The assembled app's own endpoints, read from its OpenAPI document and filtered
+   down to the ones the studio actually wrote. Swagger renders these too, but
+   buried among framework routes and in a bright white page. */
+async function showEndpoints() {
+  const runner = document.getElementById("runner");
+  try {
+    const spec = await (await fetch(PREVIEW + "/openapi.json", { cache: "no-store" })).json();
+    const mine = Object.keys(spec.paths || {})
+      .filter(x => (x.startsWith("/walker/") || x.startsWith("/function/"))
+                && !x.includes("{") && !x.includes("/admin"))
+      .sort();
+    runner.innerHTML =
+      `<div class="hint">${mine.length} endpoint${mine.length === 1 ? "" : "s"} from your panes.
+        Click one to call it with an empty body.</div>` +
+      mine.map(x => {
+        const kind = x.startsWith("/walker/") ? "walker" : "def:pub";
+        const name = x.split("/").pop();
+        return `<div class="ep">
+            <span class="verb">${kind}</span>
+            <span class="name">${name}</span>
+            <button class="key" data-call="${x}" style="margin-left:auto">call</button>
+          </div><div class="out" data-out="${x}" style="display:none"></div>`;
+      }).join("") ||
+      `<div class="hint">The app is up but exports nothing yet.</div>`;
+    runner.style.display = "block";
+    document.getElementById("pv").style.display = "none";
+    document.getElementById("pvempty").style.display = "none";
+  } catch (e) {
+    previewEmpty(`<span class="y">the app is up but its API document could not be read</span>`);
+  }
+}
+
+document.addEventListener("click", async ev => {
+  const b = ev.target.closest("button[data-call]");
+  if (!b) return;
+  const path = b.dataset.call;
+  const out = document.querySelector(`[data-out="${path}"]`);
+  out.style.display = "block";
+  out.textContent = "calling...";
+  try {
+    const r = await fetch(PREVIEW + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    const env = await r.json();
+    const body = env.ok === false
+      ? env.error
+      : ((env.data || {}).reports || []).length ? env.data.reports : (env.data || {}).result;
+    out.textContent = JSON.stringify(body, null, 2);
+  } catch (e) {
+    out.textContent = String(e);
+  }
+});
+
 function previewEmpty(msg) {
   document.getElementById("pv").style.display = "none";
+  document.getElementById("runner").style.display = "none";
   document.getElementById("pvempty").style.display = "block";
   document.getElementById("pvempty").innerHTML = msg;
 }
@@ -461,11 +598,9 @@ async function probePreview() {
 
   document.getElementById("tabpv").style.color = up ? "var(--fg)" : "var(--dim)";
   if (up && !pvUp) {
-    const f = document.getElementById("pv");
-    f.src = PREVIEW + "/docs";
-    f.style.display = "block";
-    document.getElementById("pvempty").style.display = "none";
+    await showEndpoints();
   } else if (!up) {
+    document.getElementById("runner").style.display = "none";
     previewEmpty(
       '<span class="g">$</span> curl localhost:8001/healthz\n' +
       'curl: (7) Failed to connect to localhost port 8001: Connection refused\n\n' +
@@ -820,6 +955,15 @@ document.getElementById("assemble").onclick = async () => {
 document.getElementById("reload").onclick = () => {
   pvUp = false;
   probePreview();
+};
+
+document.getElementById("tabpv").onclick = () => {
+  // escape hatch: the real Swagger page, for anyone who wants it
+  const f = document.getElementById("pv");
+  const showing = f.style.display === "block";
+  f.src = showing ? "about:blank" : PREVIEW + "/docs";
+  f.style.display = showing ? "none" : "block";
+  document.getElementById("runner").style.display = showing ? "block" : "none";
 };
 
 document.addEventListener("click", async ev => {

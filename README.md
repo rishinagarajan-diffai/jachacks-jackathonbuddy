@@ -71,13 +71,30 @@ language needs a second pass.
 
 ## How agents avoid stepping on each other
 
-Three mechanisms, in increasing order of how much they actually help:
+Four mechanisms, in increasing order of how much they actually help. Run
+`python3 reliability.py 3` to check them: it runs the two-user clash scenario
+three times with fresh users, panes and type names, and asserts six conditions
+per run. Last measured, 18/18.
 
 **1. Ownership locks.** A `Pane` is one file with one owner. Nobody else can
 prompt or edit it while you hold it. This is mutual exclusion, and it only covers
 the same-file case.
 
-**2. A shared symbol registry.** Every time a pane's code changes, its
+**2. Every agent sees what the others are doing right now.** Declared symbols
+only describe what has already landed, so two agents starting a minute apart both
+saw an empty studio and both decided they needed `node Item`. Each agent's context
+now leads with the runs in flight: who is working, the instruction they were
+given, and their plan so far.
+
+**3. A hard constraint in the coder's own instruction, because being told is not
+enough.** Told about an in-flight `Widget1`, the coder redeclared it anyway.
+Guidance buried in context is advice; the list of names other panes own is now
+prepended to the coder's instruction, and a collision is treated exactly like a
+compile error: detected deterministically, fed back, retried. Measured across
+three runs before and after, collisions went from 1/3 to 0/3, and the second
+user's feature landing went from 1/3 to 3/3.
+
+**4. A shared symbol registry.** Every time a pane's code changes, its
 declarations are parsed into `Symbol` nodes hanging off the `Pane`
 (`Pane -:Declares:-> Symbol`). Each agent's prompt then carries the real
 interfaces of every other pane, who owns them, and whether an agent is editing
@@ -105,7 +122,7 @@ live: a pane asked for a feed of `{title, url}` reused a sibling's `Snip` node
 with `'Snip' object has no attribute 'title'`. See `GET /function/agent_context`
 to print what any pane's agent is told.
 
-**3. Consensus on a contested name.** A collision becomes graph data: a
+**5. Consensus on a contested name.** A collision becomes graph data: a
 `Conflict` node with a `Contests` edge to every pane claiming the name, and an
 `Awarded` edge to the one that keeps it once a decision exists. That is the
 branch, and you can traverse it or watch it appear on `/graph`.
@@ -166,7 +183,7 @@ Real rulings from that demo, and note that neither is arrival order:
 `[reach consensus]` in the studio does the same thing, and applies the ruling
 automatically to any losing pane you own.
 
-**4. Detection and deterministic fallback, because consensus is opt-in.** Two owners
+**6. Detection and deterministic fallback, because consensus is opt-in.** Two owners
 independently declared `def:pub health()`. Assemble imported both, the second
 shadowed the first, and one owner's endpoint was replaced by the other's with no
 warning anywhere. Now:
