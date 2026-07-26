@@ -110,6 +110,40 @@ to print what any pane's agent is told.
 `Awarded` edge to the one that keeps it once a decision exists. That is the
 branch, and you can traverse it or watch it appear on `/graph`.
 
+Start from an empty studio and watch the whole thing in about two minutes:
+
+```bash
+# stop the server first, then
+rm -rf .jac/data && ./run.sh
+python3 demo_scratch.py
+```
+
+Two people, one tiny file each, three lines of Jac apiece, so every change is
+visible immediately. It runs the agents one after the other, which is what makes
+the *when* precise: nothing is contested while ana is alone, and the conflict
+exists the moment bo's code lands.
+
+```
+after ana                         after bo: the conflict arises
+  store.jac  owner=ana              store.jac  owner=ana
+  | node Item {                     | node Item { has name: str; }
+  |     has name: str;              cart.jac   owner=bo
+  | }                               | node Item { has price: float; }
+  conflicts: none                   CONFLICT: node Item [open]
+                                              contested by store.jac, cart.jac
+```
+
+Where it lives is the point: not a lint pass, not a log line, but a node on the
+same graph as everything else.
+
+```
+Studio
+  -Disputes-> Conflict(Item) status=resolved
+      -Contests-> Pane(store.jac) owner=ana
+      -Awarded--> Pane(cart.jac)  owner=bo
+      -Contests-> Pane(cart.jac)  owner=bo
+```
+
 `Resolve` asks a fourth agent, the arbiter, which pane *should* own the name given
 what each file is responsible for, then hands the losing pane's agent an
 instruction to import from the winner instead of redeclaring. Run
@@ -124,6 +158,10 @@ Real rulings from that demo, and note that neither is arrival order:
 - `walker:pub feed`, feed.jac vs feed2.jac, awarded to **feed2.jac**: *the name is
   declared as a `def:pub` function in feed2.jac, which is the correct form for an
   API endpoint that returns data, whereas feed.jac declares it as a `walker:pub`.*
+- `node Item`, store.jac vs cart.jac, awarded to **cart.jac**: *cart.jac declares
+  the node with a 'price' field, which is the data model's responsibility, while
+  store.jac's 'name' field is a generic attribute.* The loser's pane then became
+  a single line, `import from cart { Item }`, and both panes assembled and served.
 
 `[reach consensus]` in the studio does the same thing, and applies the ruling
 automatically to any losing pane you own.
@@ -277,6 +315,12 @@ harmless (it costs input tokens and nothing else).
   `{title, url}` and reused a sibling's `Snip` node, which has no `title`, so it
   passed the gate and then raised `'Snip' object has no attribute 'title'` on
   the first call. Cross-pane semantics are still on the humans.
+- **Only `Join` may create a profile.** `Snapshot` and `Advance` used to call the
+  get-or-create helper just to refresh presence, which put an edge write on the
+  shared Studio inside the polling path and inside 30 second hops: the same
+  lost-update hazard documented below. It also meant a stale browser tab
+  resurrected its own profile seconds after the graph was cleared. Presence
+  refresh is now `_seen`, which updates an existing member and creates nothing.
 - **Concurrency cost two lost writes before it was fixed, both observed.** Two
   agents running at once each lost something: a claimed pane vanished from the
   canvas (its `Pane` node and entire run history survived in the store,

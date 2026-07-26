@@ -136,6 +136,23 @@ def _member(s: Studio, who: str) -> Member {
     return (s +>:Present():+> Member(handle=who, color=color)) as Member;
 }
 
+# Refresh presence WITHOUT creating anything. `_member` creates on miss, which
+# writes an edge on the shared Studio: harmless in Join, but on the polling path
+# or inside a 30 second hop it is the same lost-update hazard that already cost a
+# claimed pane. It also meant a stale browser tab resurrected its own profile
+# after the graph was cleared.
+def _seen(s: Studio, who: str) {
+    if not who {
+        return;
+    }
+    for m in [s ->:Present:->] {
+        if m.handle == who {
+            m.last_seen = time.time();
+            return;
+        }
+    }
+}
+
 def _pane(s: Studio, target: str) -> Pane | None {
     found = [s ->:Holds:->[?path == target]];
     if found {
@@ -969,9 +986,7 @@ walker:pub Snapshot {
 
     can go with Root entry {
         s = _studio(here);
-        if self.handle {
-            _member(s, self.handle).last_seen = time.time();
-        }
+        _seen(s, self.handle);
         report _snapshot(s);
     }
 }
@@ -984,7 +999,7 @@ walker:pub Claim {
 
     can go with Root entry {
         s = _studio(here);
-        _member(s, self.handle).last_seen = time.time();
+        _seen(s, self.handle);
         p = _pane(s, self.path);
         if p is None {
             p = (s +>:Holds():+> Pane(
@@ -1044,7 +1059,7 @@ walker:pub Advance {
 
     can go with Root entry {
         s = _studio(here);
-        _member(s, self.handle).last_seen = time.time();
+        _seen(s, self.handle);
         p = _pane(s, self.path);
         if p is None {
             report {"error": "claim the pane first"};
@@ -1241,7 +1256,7 @@ walker:pub CommitHop {
 
     can go with Root entry {
         s = _studio(here);
-        _member(s, self.handle).last_seen = time.time();
+        _seen(s, self.handle);
         p = _pane(s, self.path);
         if p is None {
             report {"error": "no such pane"};
