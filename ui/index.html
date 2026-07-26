@@ -279,6 +279,7 @@ function trace(p) {
 }
 
 function paint(snap) {
+  window.__snap = snap;
   presence(snap.members);
 
   /* Two panes exporting the same name means one of them gets dropped at
@@ -294,9 +295,16 @@ function paint(snap) {
         clashes.length - open} resolved. Unresolved ones lose all but the first declarer at assemble.</div>` +
       clashes.map(c => {
         if (c.status === "resolved") {
+          // a pane of mine that lost and still declares the name has work to do
+          const mine = (snap.panes || []).find(p =>
+            p.owner === me && p.path !== c.winner && c.panes.includes(p.path));
+          const todo = mine && c.fix
+            ? ` <button class="key" data-act="apply" data-name="${c.name}"
+                 data-path="${mine.path}">apply to ${mine.path}</button>`
+            : "";
           return `<div class="row">${c.kind} <span class="sym">${c.name}</span>
             awarded to <span class="won">${c.winner}</span>
-            (contested by ${c.panes.join(", ")})</div>` +
+            (contested by ${c.panes.join(", ")})${todo}</div>` +
             (c.decision ? `<div class="why"># ${c.decision}</div>` : "");
         }
         return `<div class="row">${c.kind} <span class="sym">${c.name}</span>
@@ -639,6 +647,15 @@ document.addEventListener("click", async ev => {
      agent is told to import from the winner instead of redeclaring. Driving the
      rewrite is only possible for a pane you own, so anyone else's pane just
      shows the ruling and waits for its owner. */
+  if (b.dataset.act === "apply") {
+    const clash = ((window.__snap || {}).collisions || [])
+      .find(c => c.name === b.dataset.name);
+    if (clash && clash.fix) {
+      await drive(b.dataset.path, clash.fix, false);
+    }
+    return;
+  }
+
   if (b.dataset.act === "resolve") {
     b.disabled = true;
     try {

@@ -84,6 +84,7 @@ node Conflict {
         kind: str,
         status: str = "open",
         decision: str = "",
+        fix: str = "",
         detected: float = 0.0,
         resolved: float = 0.0;
 }
@@ -374,7 +375,8 @@ def _conflicts_json(s: Studio) -> list[dict] {
             "status": c.status,
             "panes": panes,
             "winner": winner,
-            "decision": c.decision
+            "decision": c.decision,
+            "fix": c.fix
         });
     }
     return out;
@@ -1420,6 +1422,10 @@ walker:pub Resolve {
         champion = winner as Pane;
         dispute.status = "resolved";
         dispute.decision = verdict.reason;
+        # kept on the node, not just in this response: the pane that has to change
+        # usually belongs to the other person, who needs to see the instruction in
+        # their own browser
+        dispute.fix = verdict.loser_fix;
         dispute.resolved = time.time();
         dispute +>:Awarded():+> champion;
 
