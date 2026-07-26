@@ -105,7 +105,30 @@ live: a pane asked for a feed of `{title, url}` reused a sibling's `Snip` node
 with `'Snip' object has no attribute 'title'`. See `GET /function/agent_context`
 to print what any pane's agent is told.
 
-**3. Collision detection, because the first two are not enough.** Two owners
+**3. Consensus on a contested name.** A collision becomes graph data: a
+`Conflict` node with a `Contests` edge to every pane claiming the name, and an
+`Awarded` edge to the one that keeps it once a decision exists. That is the
+branch, and you can traverse it or watch it appear on `/graph`.
+
+`Resolve` asks a fourth agent, the arbiter, which pane *should* own the name given
+what each file is responsible for, then hands the losing pane's agent an
+instruction to import from the winner instead of redeclaring. Run
+`python3 demo_conflict.py` for the whole arc: two owners' agents running at the
+same time, the conflict emerging, the ruling, and the loser converging.
+
+Real rulings from that demo, and note that neither is arrival order:
+
+- `def:pub health`, api.jac vs probe.jac, awarded to **api.jac**: *api.jac
+  already owns the other health-check-like endpoints (ping, stats, about), so the
+  health declaration belongs with them for API-surface consistency.*
+- `walker:pub feed`, feed.jac vs feed2.jac, awarded to **feed2.jac**: *the name is
+  declared as a `def:pub` function in feed2.jac, which is the correct form for an
+  API endpoint that returns data, whereas feed.jac declares it as a `walker:pub`.*
+
+`[reach consensus]` in the studio does the same thing, and applies the ruling
+automatically to any losing pane you own.
+
+**4. Detection and deterministic fallback, because consensus is opt-in.** Two owners
 independently declared `def:pub health()`. Assemble imported both, the second
 shadowed the first, and one owner's endpoint was replaced by the other's with no
 warning anywhere. Now:
@@ -254,6 +277,28 @@ harmless (it costs input tokens and nothing else).
   `{title, url}` and reused a sibling's `Snip` node, which has no `title`, so it
   passed the gate and then raised `'Snip' object has no attribute 'title'` on
   the first call. Cross-pane semantics are still on the humans.
+- **Concurrency cost two lost writes before it was fixed, both observed.** Two
+  agents running at once each lost something: a claimed pane vanished from the
+  canvas (its `Pane` node and entire run history survived in the store,
+  unreachable, because the `Holds` edge was gone), and an opened agent run
+  disappeared 0.1s after being created. Both had the same shape: a transaction
+  that read the shared `Studio`, stayed open for the length of a model call or a
+  poll, and committed a stale snapshot over a concurrent structural change. Two
+  changes fixed it: the poll cursor is now **derived** from the panes rather than
+  a counter every hop increments (`_cursor`, and `_touch` is deliberately a
+  no-op), and `Snapshot` is strictly read-only, with registry repair moved to
+  `Join` and the `Reindex` walker. Long hops now write only their own Pane, Step
+  and AgentRun nodes. If you add a write to the polling path, you are
+  reintroducing this.
+- **Excluding a broken pane can strand a healthy one.** `feed.jac` compiled fine
+  but imported from a pane that did not, so dropping the broken one left the good
+  one importing a module that was never written, and the preview refused to boot.
+  `_compiling_panes` now iterates to a fixpoint, excluding dependents of excluded
+  panes.
+- **`import from mod { name }` takes no trailing semicolon**, while `import mod;`
+  does. The model got this wrong every time and it blocked the entire consensus
+  mechanism, since importing is exactly what a losing pane must do. It is now
+  called out explicitly in the coder's prompt.
 - **Polling repaints preserve what you are typing.** Prompt boxes, unsaved pane
   edits and the caret survive a repaint; without that the 1.5s poll silently ate
   half-typed input (it did, until it was fixed).

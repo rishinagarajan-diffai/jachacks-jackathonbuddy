@@ -117,7 +117,14 @@ This file is assembled into a running server, so anything callable over HTTP is
 spawned on root: a `walker:pub` must therefore have `can <name> with Root entry`,
 never `with SomeNode entry`, or it never fires. Inputs arrive as `has` fields on
 the walker (`has action: str;`) and are read as `self.action`, not invented inline.
-Report real values with `report`, and create nodes with `here ++> Node(...)`.""";
+Report real values with `report`, and create nodes with `here ++> Node(...)`.
+
+Imports have two forms and only one of them takes a semicolon:
+    import from models { Snip, Click }      <- selective import, NO semicolon
+    import time;                            <- plain module import, semicolon
+Writing `import from models { Snip };` is a compile error (E0030, unexpected
+semicolon at module level). This matters because importing a name another pane
+owns is how you avoid redeclaring it.""";
 sem write_code.path = "The file being written.";
 sem write_code.current = "Current contents, to edit rather than replace wholesale where sensible.";
 sem write_code.request = "What the owner asked for, in their words.";
@@ -140,3 +147,31 @@ sem review_code.request = "What the owner originally asked for.";
 sem review_code.rules = """The authoritative Jac language reference. Check the code against this, not
 against your recollection of Jac. If the reference shows a form the code already uses,
 that form is correct: do not "fix" it.""";
+
+# --- the arbiter: only runs when two panes claim the same name --------------
+
+obj Verdict {
+    has winner: str,
+        reason: str,
+        loser_fix: str;
+}
+
+sem Verdict.winner = "The exact path of the pane that should keep the declaration, copied verbatim from the candidates.";
+sem Verdict.reason = "One sentence a teammate can read, saying why that pane is the right owner.";
+sem Verdict.loser_fix = "A single instruction, addressed to the other pane's agent, telling it to stop declaring the name and import it from the winning pane instead. Name both the symbol and the winning file.";
+
+def arbitrate(name: str, kind: str, candidates: str, rules: str) -> Verdict by coder_llm(temperature=0.0, max_tokens=900);
+
+sem arbitrate = """Two people's agents independently declared the same name in different files of
+one shared Jac app, so one of them has to give it up: if both survive, the
+assembled app imports one and silently drops the other.
+
+Decide which file should own the declaration. Prefer the file where it belongs by
+responsibility (data models with the models, endpoints with the API surface, the
+file whose other declarations depend on it), not merely the one that got there
+first. Then write the instruction the losing pane's agent will act on, which must
+tell it to import the name from the winner rather than declare its own.""";
+sem arbitrate.name = "The contested name.";
+sem arbitrate.kind = "What kind of declaration it is (node, edge, walker:pub, def:pub).";
+sem arbitrate.candidates = "Each contesting pane: its path, its owner, how it declares the name, and the rest of what that file declares.";
+sem arbitrate.rules = "The authoritative Jac language reference, for judging which form is correct.";

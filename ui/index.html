@@ -55,10 +55,15 @@
   .off { opacity: .4; }
 
   .warn {
-    display: none; padding: 6px 12px; font-size: 12px;
-    background: #2a1a1c; color: var(--red); border-bottom: 1px solid #47262a;
+    display: none; padding: 6px 12px 8px; font-size: 12px;
+    background: #221a1c; color: var(--dim); border-bottom: 1px solid #3a262a;
   }
-  .warn b { color: var(--yellow); font-weight: 500; }
+  .warn .hdr { color: var(--red); }
+  .warn .row { padding: 2px 0 2px 14px; }
+  .warn .sym { color: var(--yellow); }
+  .warn .won { color: var(--green); }
+  .warn .vs { color: var(--fg); }
+  .warn .why { color: var(--dim); padding-left: 28px; }
   main { display: grid; grid-template-columns: 1fr 1fr; overflow: hidden; background: var(--bg); }
 
   /* left: stacked split panes */
@@ -280,12 +285,24 @@ function paint(snap) {
      assemble. Ownership cannot prevent it (different files, different owners) so
      the studio has to say so out loud. */
   const warn = document.getElementById("warn");
-  const clashes = snap.collisions || [];
+  const clashes = (snap.collisions || []).filter(c => c.status !== "gone");
   if (clashes.length) {
+    const open = clashes.filter(c => c.status === "open").length;
     warn.style.display = "block";
-    warn.innerHTML = "name collision: " + clashes.map(c =>
-      `<b>${c.kind} ${c.name}</b> declared by ${c.panes.join(" and ")}`
-    ).join("; ") + ". First one wins at assemble, the rest are dropped.";
+    warn.innerHTML =
+      `<div class="hdr">contested names: ${open} open, ${
+        clashes.length - open} resolved. Unresolved ones lose all but the first declarer at assemble.</div>` +
+      clashes.map(c => {
+        if (c.status === "resolved") {
+          return `<div class="row">${c.kind} <span class="sym">${c.name}</span>
+            awarded to <span class="won">${c.winner}</span>
+            (contested by ${c.panes.join(", ")})</div>` +
+            (c.decision ? `<div class="why"># ${c.decision}</div>` : "");
+        }
+        return `<div class="row">${c.kind} <span class="sym">${c.name}</span>
+          <span class="vs">${c.panes.join(" vs ")}</span>
+          <button class="key" data-act="resolve" data-name="${c.name}">reach consensus</button></div>`;
+      }).join("");
   } else {
     warn.style.display = "none";
   }
@@ -617,6 +634,30 @@ document.getElementById("reload").onclick = () => {
 document.addEventListener("click", async ev => {
   const b = ev.target.closest("button[data-act]");
   if (!b) return;
+
+  /* Consensus on a contested name: the arbiter rules, then the losing pane's
+     agent is told to import from the winner instead of redeclaring. Driving the
+     rewrite is only possible for a pane you own, so anyone else's pane just
+     shows the ruling and waits for its owner. */
+  if (b.dataset.act === "resolve") {
+    b.disabled = true;
+    try {
+      const out = await call("Resolve", { name: b.dataset.name });
+      await refresh(true);
+      for (const loser of out.losers || []) {
+        if (loser.owner === me) {
+          await drive(loser.path, loser.instruction, false);
+        } else {
+          fail(new Error(
+            `${loser.path} belongs to ${loser.owner}: they need to apply "` +
+            `${loser.instruction.slice(0, 60)}..."`));
+        }
+      }
+    } catch (e) { fail(e); }
+    await refresh(true);
+    return;
+  }
+
   const path = b.dataset.path;
   try {
     if (b.dataset.act === "claim") await call("Claim", { path, handle: me });

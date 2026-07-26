@@ -20,7 +20,7 @@ import time;
 import os;
 import subprocess;
 import from typing { Generator }
-import from agents { plan_change, write_code, review_code, jac_primer }
+import from agents { plan_change, write_code, review_code, arbitrate, jac_primer }
 
 glob PREVIEW_DIR: str = "preview";
 glob PREVIEW_PORT: str = "8001";
@@ -73,6 +73,21 @@ node Symbol {
         detail: str;
 }
 
+obj Clash {
+    has name: str,
+        kind: str,
+        panes: list[str];
+}
+
+node Conflict {
+    has name: str,
+        kind: str,
+        status: str = "open",
+        decision: str = "",
+        detected: float = 0.0,
+        resolved: float = 0.0;
+}
+
 node Revision {
     has prompt: str,
         code: str,
@@ -88,6 +103,14 @@ edge Present: Studio --> Member {}
 edge History: Pane --> Revision {}
 
 edge Declares: Pane --> Symbol {}
+
+# The branch: one Conflict points at every pane contesting a name, and once the
+# arbiter has ruled, an Awarded edge points at the one that keeps it.
+edge Disputes: Studio --> Conflict {}
+
+edge Contests: Conflict --> Pane {}
+
+edge Awarded: Conflict --> Pane {}
 
 edge Ran: Pane --> AgentRun {}
 
@@ -231,7 +254,7 @@ def _reindex(p: Pane) {
 
 # Two panes claiming the same name. Collides on the name alone, because that is
 # what the generated entry module imports and therefore what shadows.
-def _collisions(s: Studio) -> list[dict] {
+def _collisions(s: Studio) -> list[Clash] {
     names: list[str] = [];
     owners: list[list[str]] = [];
     kinds: list[str] = [];
@@ -249,11 +272,93 @@ def _collisions(s: Studio) -> list[dict] {
             }
         }
     }
-    out: list[dict] = [];
+    out: list[Clash] = [];
     for k in range(len(names)) {
         if len(owners[k]) > 1 {
-            out.append({"name": names[k], "kind": kinds[k], "panes": owners[k]});
+            out.append(Clash(name=names[k], kind=kinds[k], panes=owners[k]));
         }
+    }
+    return out;
+}
+
+# Mirror the detected collisions into the graph, so a conflict is something you
+# can traverse and hang a decision off, rather than a value recomputed per
+# request. This is what makes the branch visible on /graph.
+def _sync_conflicts(s: Studio) {
+    live = _collisions(s);
+    live_names: list[str] = [];
+    for c in live {
+        live_names.append(c.name);
+    }
+    existing: list[str] = [];
+    for known in [s ->:Disputes:->] {
+        existing.append(known.name);
+        # a conflict the code no longer contains is settled, however it happened
+        if known.name not in live_names and known.status == "open" {
+            known.status = "gone";
+            known.resolved = time.time();
+        }
+    }
+    for c in live {
+        if c.name in existing {
+            # A conflict already tracked can still gain contestants: a third pane
+            # declaring the same name later must join the dispute, or the arbiter
+            # rules on a stale set.
+            for known in [s ->:Disputes:->] {
+                if known.name != c.name {
+                    continue;
+                }
+                listed: list[str] = [];
+                for already in [known ->:Contests:->] {
+                    listed.append(already.path);
+                }
+                for path in c.panes {
+                    if path not in listed {
+                        joiner = _pane(s, path);
+                        if joiner is not None {
+                            known +>:Contests():+> joiner;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        conflict = (s +>:Disputes():+> Conflict(
+            name=c.name,
+            kind=c.kind,
+            detected=time.time()
+        )) as Conflict;
+        for path in c.panes {
+            other = _pane(s, path);
+            if other is not None {
+                conflict +>:Contests():+> other;
+            }
+        }
+    }
+}
+
+def _conflicts_json(s: Studio) -> list[dict] {
+    out: list[dict] = [];
+    for c in [s ->:Disputes:->] {
+        if c.status == "gone" {
+            continue;
+        }
+        panes: list[str] = [];
+        for p in [c ->:Contests:->] {
+            panes.append(p.path);
+        }
+        winner = "";
+        for w in [c ->:Awarded:->] {
+            winner = w.path;
+        }
+        out.append({
+            "name": c.name,
+            "kind": c.kind,
+            "status": c.status,
+            "panes": panes,
+            "winner": winner,
+            "decision": c.decision
+        });
     }
     return out;
 }
@@ -349,11 +454,6 @@ def _pane_json(p: Pane) -> dict {
 def _snapshot(s: Studio) -> dict {
     panes: list[dict] = [];
     for p in [s ->:Holds:->] {
-        # backfill for panes written before the registry existed: cheap, bounded,
-        # and idempotent, so it self-heals without an admin step
-        if p.code.strip() and not [p ->:Declares:->] {
-            _reindex(p);
-        }
         panes.append(_pane_json(p));
     }
     members: list[dict] = [];
@@ -366,16 +466,59 @@ def _snapshot(s: Studio) -> dict {
         });
     }
     return {
-        "version": s.version,
+        "version": _cursor(s),
         "panes": panes,
         "members": members,
-        "collisions": _collisions(s),
+        "collisions": _conflicts_json(s),
         "preview": "http://localhost:" + PREVIEW_PORT
     };
 }
 
+# The poll cursor, DERIVED rather than stored.
+#
+# This used to be a counter that every hop incremented (`_touch`). That put a
+# write to the single hottest node in the graph inside transactions that stay
+# open for the length of a model call, and a measured 37 second hop committed a
+# Studio snapshot read before a concurrent claim, silently detaching the other
+# owner's pane: its Pane node and entire run history survived in the store,
+# unreachable, because the Holds edge was gone.
+#
+# Computing the cursor from the panes instead means the long hops write only
+# their own Pane, Step and AgentRun nodes, never the shared Studio. The
+# lost-update window shrinks from the duration of a model call to the duration
+# of a claim.
+def _cursor(s: Studio) -> int {
+    total = 0;
+    for p in [s ->:Holds:->] {
+        total += p.version * 7 + len([p ->:History:->]) * 3 + len([p ->:Ran:->]);
+        if p.status == "generating" {
+            total += 1;
+        }
+        run = _latest_run(p);
+        if run is not None {
+            total += len([run ->:Did:->]);
+        }
+    }
+    for c in [s ->:Disputes:->] {
+        total += 2;
+        if c.status == "resolved" {
+            total += 1;
+        }
+    }
+    # Presence in coarse buckets, so idle browsers still refresh each other's
+    # dots without the cursor churning on every poll. Offset from a fixed epoch
+    # purely to keep the number readable: raw unix seconds made the status line
+    # read v2856161706.
+    for member in [s ->:Present:->] {
+        total += int((member.last_seen - 1785000000.0) / 5.0);
+    }
+    return total;
+}
+
 def _touch(s: Studio) {
-    s.version += 1;
+    # deliberately a no-op: kept so every call site reads as "state changed
+    # here" while nothing writes the shared node. See _cursor above.
+    ;
 }
 
 # --- agent run bookkeeping ------------------------------------------------
@@ -453,6 +596,7 @@ def _finish_run(s: Studio, p: Pane, r: AgentRun, code: str, note: str) {
     p.version += 1;
     p.updated = time.time();
     _reindex(p);
+    _sync_conflicts(s);
 }
 
 # Streamed output is raw text, so it can arrive wrapped in a markdown fence no
@@ -614,13 +758,67 @@ def _pub_names(code: str) -> list[str] {
     return names;
 }
 
-# Panes that do not compile are left out rather than breaking the whole app.
+# Which pane modules a pane imports from, so a dependent is not left importing
+# something that got excluded.
+def _module_deps(code: str) -> list[str] {
+    deps: list[str] = [];
+    for line in code.split(chr(10)) {
+        trimmed = line.strip();
+        if not trimmed.startswith("import") {
+            continue;
+        }
+        rest = "";
+        if trimmed.startswith("import from ") {
+            rest = trimmed[len("import from "):];
+        } elif trimmed.startswith("import ") {
+            rest = trimmed[len("import "):];
+        }
+        mod = rest.split("{")[0].split(" ")[0].strip().rstrip(";").lstrip(".");
+        if mod and mod not in deps {
+            deps.append(mod);
+        }
+    }
+    return deps;
+}
+
+# Panes that do not compile are left out rather than breaking the whole app, and
+# so is any pane that imports one of them: excluding a broken pane once took a
+# healthy dependent down with it, because the entry module still wired the
+# dependent and its import no longer resolved. Iterated to a fixpoint, since
+# dropping a dependent can orphan its own dependents.
 def _compiling_panes(s: Studio) -> list[Pane] {
     ok: list[Pane] = [];
     for p in [s ->:Holds:->] {
         if p.code.strip() == "" or not _compile_errors(p.path, p.code) {
             ok.append(p);
         }
+    }
+    settled = False;
+    while not settled {
+        settled = True;
+        present: list[str] = [];
+        for p in ok {
+            present.append(p.path.removesuffix(".jac").replace("/", "."));
+        }
+        keep: list[Pane] = [];
+        for p in ok {
+            missing = "";
+            for dep in _module_deps(p.code) {
+                # only pane-to-pane imports matter; stdlib and jaclang resolve anyway
+                for other in [s ->:Holds:->] {
+                    mod = other.path.removesuffix(".jac").replace("/", ".");
+                    if dep == mod and mod not in present {
+                        missing = dep;
+                    }
+                }
+            }
+            if missing {
+                settled = False;
+            } else {
+                keep.append(p);
+            }
+        }
+        ok = keep;
     }
     return ok;
 }
@@ -722,6 +920,34 @@ def _restart_preview -> str {
 
 # --- walkers: every user action ------------------------------------------
 
+# Bring the registry and the conflict set in step with the code. Called when a
+# member joins and by the Reindex walker, NOT from _snapshot: the polling path is
+# hit every 1.5 seconds by every browser, and a writing transaction there erases
+# concurrent structural changes. That cost a claimed pane and an opened agent run
+# before it was moved out.
+def _repair(s: Studio) {
+    for p in [s ->:Holds:->] {
+        if p.code.strip() and not [p ->:Declares:->] {
+            _reindex(p);
+        }
+    }
+    _sync_conflicts(s);
+}
+
+walker:pub Reindex {
+    """Re-derive the symbol registry and conflict set from the panes."""
+    has reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        for p in [s ->:Holds:->] {
+            _reindex(p);
+        }
+        _sync_conflicts(s);
+        report {"panes": len([s ->:Holds:->]), "conflicts": _conflicts_json(s)};
+    }
+}
+
 walker:pub Join {
     """Enter the studio. Idempotent -- re-joining just refreshes presence."""
     has handle: str,
@@ -731,7 +957,7 @@ walker:pub Join {
         s = _studio(here);
         m = _member(s, self.handle);
         m.last_seen = time.time();
-        _touch(s);
+        _repair(s);
         report {"me": {"handle": m.handle, "color": m.color}, "studio": _snapshot(s)};
     }
 }
@@ -773,7 +999,7 @@ walker:pub Claim {
             p.owner = self.handle;
         }
         _touch(s);
-        report {"pane": _pane_json(p), "version": s.version};
+        report {"pane": _pane_json(p), "version": _cursor(s)};
     }
 }
 
@@ -794,7 +1020,7 @@ walker:pub Release {
             p.owner = "";
             _touch(s);
         }
-        report {"pane": _pane_json(p), "version": s.version};
+        report {"pane": _pane_json(p), "version": _cursor(s)};
     }
 }
 
@@ -844,13 +1070,13 @@ walker:pub Advance {
             )) as AgentRun;
             p.status = "generating";
             _touch(s);
-            report {"run": _run_json(run), "done": False, "version": s.version};
+            report {"run": _run_json(run), "done": False, "version": _cursor(s)};
             disengage;
         }
 
         stage = _next_stage(run);
         if stage == "" {
-            report {"run": _run_json(run), "done": True, "version": s.version};
+            report {"run": _run_json(run), "done": True, "version": _cursor(s)};
             disengage;
         }
 
@@ -866,7 +1092,7 @@ walker:pub Advance {
             if stage == "reviewer" {
                 _finish_run(s, p, run, p.code, "dry run, no model calls");
             }
-            report {"run": _run_json(run), "done": stage == "reviewer", "version": s.version};
+            report {"run": _run_json(run), "done": stage == "reviewer", "version": _cursor(s)};
             disengage;
         }
 
@@ -898,7 +1124,7 @@ walker:pub Advance {
                 );
             } else {
                 out = _settle_reviewer(s, p, run, step, siblings);
-                report {"run": _run_json(run), "done": True, "version": s.version};
+                report {"run": _run_json(run), "done": True, "version": _cursor(s)};
                 disengage;
             }
         } except Exception as e {
@@ -908,7 +1134,7 @@ walker:pub Advance {
         }
 
         _touch(s);
-        report {"run": _run_json(run), "done": run.status == "done", "version": s.version};
+        report {"run": _run_json(run), "done": run.status == "done", "version": _cursor(s)};
     }
 }
 
@@ -1054,7 +1280,7 @@ walker:pub CommitHop {
             step.started = step.finished - (self.ms / 1000.0);
         }
         _touch(s);
-        report {"run": _run_json(run), "done": False, "version": s.version};
+        report {"run": _run_json(run), "done": False, "version": _cursor(s)};
     }
 }
 
@@ -1082,8 +1308,9 @@ walker:pub Edit {
         p.version += 1;
         p.updated = time.time();
         _reindex(p);
+        _sync_conflicts(s);
         _touch(s);
-        report {"pane": _pane_json(p), "version": s.version};
+        report {"pane": _pane_json(p), "version": _cursor(s)};
     }
 }
 
@@ -1092,6 +1319,115 @@ walker:pub Edit {
 # nothing the studio UI does not already display.
 def:pub agent_context(path: str) -> str {
     return _shared_context(_studio(root), path);
+}
+
+walker:pub Resolve {
+    """Reach a decision on a contested name, and record it on the graph.
+
+    Deterministic arbitration (first declarer wins) is what `Assemble` falls back
+    to, but it is not consensus: it just picks by arrival order, and the loser's
+    file is left declaring something that gets dropped. This walker asks the
+    arbiter which pane *should* own the name given what each file is responsible
+    for, writes the ruling onto the Conflict node, and hands back an instruction
+    for the losing pane's agent to act on, so the loser converges on the winner
+    instead of being silently overruled.
+    """
+    has name: str,
+        reports: list[dict] = [];
+
+    can go with Root entry {
+        s = _studio(here);
+        _sync_conflicts(s);
+
+        target: Conflict | None = None;
+        for c in [s ->:Disputes:->] {
+            if c.name == self.name and c.status == "open" {
+                target = c;
+            }
+        }
+        if target is None {
+            report {"error": "no open conflict named " + self.name};
+            disengage;
+        }
+        # the guard above already returned, but the checker needs the narrowing
+        dispute = target as Conflict;
+
+        contenders = [dispute ->:Contests:->];
+        if len(contenders) < 2 {
+            report {"error": "conflict has fewer than two panes"};
+            disengage;
+        }
+
+        blocks: list[str] = [];
+        for p in contenders {
+            decl = "";
+            for sym in [p ->:Declares:->] {
+                if sym.name == self.name {
+                    decl = sym.kind + " " + sym.detail;
+                }
+            }
+            others: list[str] = [];
+            for sym in [p ->:Declares:->] {
+                if sym.name != self.name {
+                    others.append(sym.kind + " " + sym.name);
+                }
+            }
+            blocks.append(
+                p.path + "  (owner: " + (p.owner or "unclaimed") + ")" + chr(10)
+                + "    declares the contested name as: " + (decl or "(unknown)") + chr(10)
+                + "    the rest of this file: " + (", ".join(others) or "(nothing else)")
+            );
+        }
+
+        try {
+            verdict = arbitrate(
+                self.name, dispute.kind, chr(10).join(blocks), jac_primer()
+            );
+        } except Exception as e {
+            report {"error": "arbiter failed: " + str(e)};
+            disengage;
+        }
+
+        # The arbiter picks, but the graph decides what is real: an unrecognised
+        # winner falls back to the first declarer rather than corrupting state.
+        winner: Pane | None = None;
+        for p in contenders {
+            if p.path == verdict.winner.strip() {
+                winner = p;
+            }
+        }
+        fallback = False;
+        if winner is None {
+            winner = contenders[0];
+            fallback = True;
+        }
+
+        champion = winner as Pane;
+        dispute.status = "resolved";
+        dispute.decision = verdict.reason;
+        dispute.resolved = time.time();
+        dispute +>:Awarded():+> champion;
+
+        losers: list[dict] = [];
+        for p in contenders {
+            if p.path != champion.path {
+                losers.append({
+                    "path": p.path,
+                    "owner": p.owner,
+                    "instruction": verdict.loser_fix
+                });
+            }
+        }
+        _touch(s);
+        report {
+            "name": self.name,
+            "winner": champion.path,
+            "reason": verdict.reason,
+            "arbiter_fallback": fallback,
+            "losers": losers,
+            "version": _cursor(s)
+        };
+    }
 }
 
 walker:pub Assemble {
@@ -1106,8 +1442,8 @@ walker:pub Assemble {
         report {
             "written": written,
             "preview": status,
-            "collisions": _collisions(s),
-            "version": s.version
+            "collisions": _conflicts_json(s),
+            "version": _cursor(s)
         };
     }
 }
