@@ -67,6 +67,12 @@ node Step {
         finished: float = 0.0;
 }
 
+node Symbol {
+    has name: str,
+        kind: str,
+        detail: str;
+}
+
 node Revision {
     has prompt: str,
         code: str,
@@ -80,6 +86,8 @@ edge Holds: Studio --> Pane {}
 edge Present: Studio --> Member {}
 
 edge History: Pane --> Revision {}
+
+edge Declares: Pane --> Symbol {}
 
 edge Ran: Pane --> AgentRun {}
 
@@ -113,37 +121,185 @@ def _pane(s: Studio, target: str) -> Pane | None {
     return None;
 }
 
-# A one-line shape of a pane, so sibling agents stay compatible with it.
-def _summarize(code: str) -> str {
-    names: list[str] = [];
-    for line in code.split(chr(10)) {
-        trimmed = line.strip();
-        for kw in ["node ", "edge ", "walker ", "obj ", "def ", "def:pub ", "enum "] {
-            if trimmed.startswith(kw) {
-                names.append(trimmed[:80]);
+# --- the shared symbol registry --------------------------------------------
+#
+# Ownership stops two agents writing the same file, but it says nothing about two
+# agents writing *different* files that collide. Before this existed, the only
+# cross-agent context was a digest of each sibling's declaration lines truncated
+# to 80 characters, which was not enough twice over, both observed live:
+#
+#   1. A pane asked for a feed of {title, url} reused a sibling's `Snip` node,
+#      whose fields were never in the digest. It compiled, then died on the first
+#      call with 'Snip' object has no attribute 'title'.
+#   2. Two owners independently declared `def:pub health()`. Assemble imported
+#      both, the second shadowed the first, and mishi's endpoint was silently
+#      replaced by rishi's with no warning anywhere.
+#
+# So declarations are parsed into Symbol nodes hanging off each Pane. That gives
+# the agents real interfaces (field names, signatures) instead of a truncated
+# line, and gives the studio a collision check that names both offenders.
+
+def _decl_kind(line: str) -> str {
+    for kw in [
+        "walker:pub ", "walker ", "def:pub ", "def ", "node ", "edge ", "obj ", "enum "
+    ] {
+        if line.startswith(kw) {
+            return kw.strip();
+        }
+    }
+    return "";
+}
+
+def _leading_name(text: str) -> str {
+    name = "";
+    for ch in text {
+        if ch.isalnum() or ch == "_" {
+            name += ch;
+        } else {
+            break;
+        }
+    }
+    return name;
+}
+
+# Field names declared by a `has` block, so a sibling agent can see that Snip
+# carries slug and url rather than guessing at title.
+def _has_fields(body: str) -> list[str] {
+    fields: list[str] = [];
+    for chunk in body.split("has ")[1:] {
+        decl = chunk.split(";")[0];
+        for part in decl.split(",") {
+            token = part.split(":")[0].split("=")[0].strip();
+            if token and token not in fields {
+                fields.append(token);
             }
         }
     }
-    if not names {
-        return "(empty)";
-    }
-    return "; ".join(names[:12]);
+    return fields;
 }
 
-def _siblings(s: Studio, path: str) -> str {
-    lines: list[str] = [];
+def _parse_decls(code: str) -> list[dict] {
+    out: list[dict] = [];
+    lines = code.split(chr(10));
+    i = 0;
+    while i < len(lines) {
+        raw = lines[i].strip();
+        kind = _decl_kind(raw);
+        if not kind {
+            i += 1;
+            continue;
+        }
+        rest = raw[len(kind):].strip();
+        name = _leading_name(rest);
+        if not name {
+            i += 1;
+            continue;
+        }
+        signature = rest.split("{")[0].strip().rstrip(";").strip();
+        detail = name;
+        if kind in ["def", "def:pub"] {
+            detail = signature;
+        } elif kind == "edge" {
+            detail = signature;
+        } else {
+            body = "";
+            j = i + 1;
+            while j < len(lines) and lines[j].strip() != "}" {
+                body += lines[j] + chr(10);
+                j += 1;
+            }
+            fields = _has_fields(body);
+            if fields {
+                detail = name + ": " + ", ".join(fields);
+            }
+            i = j;
+        }
+        out.append({"kind": kind, "name": name, "detail": detail});
+        i += 1;
+    }
+    return out;
+}
+
+def _reindex(p: Pane) {
+    for old in [p ->:Declares:->] {
+        del old;
+    }
+    for d in _parse_decls(p.code) {
+        p +>:Declares():+> Symbol(name=d["name"], kind=d["kind"], detail=d["detail"]);
+    }
+}
+
+# Two panes claiming the same name. Collides on the name alone, because that is
+# what the generated entry module imports and therefore what shadows.
+def _collisions(s: Studio) -> list[dict] {
+    names: list[str] = [];
+    owners: list[list[str]] = [];
+    kinds: list[str] = [];
     for p in [s ->:Holds:->] {
-        if p.path != path {
-            lines.append(p.path + " -> " + _summarize(p.code));
+        for sym in [p ->:Declares:->] {
+            if sym.name in names {
+                spot = names.index(sym.name);
+                if p.path not in owners[spot] {
+                    owners[spot].append(p.path);
+                }
+            } else {
+                names.append(sym.name);
+                owners.append([p.path]);
+                kinds.append(sym.kind);
+            }
         }
     }
-    if not lines {
-        return "(no other panes yet)";
+    out: list[dict] = [];
+    for k in range(len(names)) {
+        if len(owners[k]) > 1 {
+            out.append({"name": names[k], "kind": kinds[k], "panes": owners[k]});
+        }
     }
-    return chr(10).join(lines);
+    return out;
 }
 
-# The live trace of one agent run: the three nodes and where it is now. This is
+# What one agent is told about everyone else's work: real interfaces, who owns
+# them, whether an agent is editing them right now, and the names it must not
+# redeclare.
+def _shared_context(s: Studio, path: str) -> str {
+    blocks: list[str] = [];
+    reserved: list[str] = [];
+    for p in [s ->:Holds:->] {
+        if p.path == path {
+            continue;
+        }
+        head = p.path + "  (owner: " + (p.owner or "unclaimed") + ")";
+        run = _latest_run(p);
+        if run is not None and run.status not in ["done", "failed"] {
+            head += "  [an agent is editing this file RIGHT NOW, stage "
+                + run.status + ": its interface may change under you]";
+        }
+        rows: list[str] = [head];
+        syms = [p ->:Declares:->];
+        if not syms {
+            rows.append("    (empty)");
+        }
+        for sym in syms {
+            rows.append("    " + sym.kind + " " + sym.detail);
+            if sym.name not in reserved {
+                reserved.append(sym.name);
+            }
+        }
+        blocks.append(chr(10).join(rows));
+    }
+    if not blocks {
+        return "(no other panes yet)";
+    }
+    text = chr(10).join(blocks);
+    text += chr(10) + chr(10)
+        + "These names are already declared by the panes above. Do NOT redeclare "
+        + "any of them: importing is correct, redeclaring collides and one of the "
+        + "two will be silently dropped when the app is assembled. "
+        + ", ".join(reserved);
+    return text;
+}
+
+# The live trace of one agent run:# The live trace of one agent run: the three nodes and where it is now. This is
 # read straight off the graph, so every browser sees the same in-flight state.
 def _run_json(r: AgentRun) -> dict {
     steps: list[dict] = [];
@@ -184,6 +340,7 @@ def _pane_json(p: Pane) -> dict {
         "version": p.version,
         "updated": p.updated,
         "revisions": len([p ->:History:->]),
+        "symbols": len([p ->:Declares:->]),
         "runs": len([p ->:Ran:->]),
         "run": _run_json(run) if run is not None else None
     };
@@ -192,6 +349,11 @@ def _pane_json(p: Pane) -> dict {
 def _snapshot(s: Studio) -> dict {
     panes: list[dict] = [];
     for p in [s ->:Holds:->] {
+        # backfill for panes written before the registry existed: cheap, bounded,
+        # and idempotent, so it self-heals without an admin step
+        if p.code.strip() and not [p ->:Declares:->] {
+            _reindex(p);
+        }
         panes.append(_pane_json(p));
     }
     members: list[dict] = [];
@@ -207,6 +369,7 @@ def _snapshot(s: Studio) -> dict {
         "version": s.version,
         "panes": panes,
         "members": members,
+        "collisions": _collisions(s),
         "preview": "http://localhost:" + PREVIEW_PORT
     };
 }
@@ -289,6 +452,7 @@ def _finish_run(s: Studio, p: Pane, r: AgentRun, code: str, note: str) {
     p.status = "idle";
     p.version += 1;
     p.updated = time.time();
+    _reindex(p);
 }
 
 # Streamed output is raw text, so it can arrive wrapped in a markdown fence no
@@ -450,28 +614,6 @@ def _pub_names(code: str) -> list[str] {
     return names;
 }
 
-# Generate the entry module that pulls every pane into the running app.
-def _entry_module(s: Studio) -> str {
-    lines: list[str] = ['"""Generated by vibegraph Assemble. Edited panes overwrite this."""'];
-    for p in _compiling_panes(s) {
-        if p.path == "main.jac" {
-            continue;
-        }
-        dotted = p.path.removesuffix(".jac").replace("/", ".");
-        names = _pub_names(p.code);
-        if names {
-            lines.append("import from " + dotted + " { " + ", ".join(names) + " }");
-        } else {
-            lines.append("import " + dotted + ";");
-        }
-    }
-    lines.append("");
-    lines.append("def:pub studio_manifest() -> list[str] {");
-    lines.append("    return " + str([p.path for p in _compiling_panes(s)]) + ";");
-    lines.append("}");
-    return chr(10).join(lines);
-}
-
 # Panes that do not compile are left out rather than breaking the whole app.
 def _compiling_panes(s: Studio) -> list[Pane] {
     ok: list[Pane] = [];
@@ -481,6 +623,48 @@ def _compiling_panes(s: Studio) -> list[Pane] {
         }
     }
     return ok;
+}
+
+# Generate the entry module that pulls every pane into the running app. When two
+# panes export the same name the first declarer wins and the loss is written into
+# the file as a comment, because the alternative (importing both) silently
+# replaced one owner's endpoint with another's.
+def _entry_module(s: Studio) -> str {
+    lines: list[str] = ['"""Generated by vibegraph Assemble. Edited panes overwrite this."""'];
+    taken: list[str] = [];
+    for p in _compiling_panes(s) {
+        if p.path == "main.jac" {
+            continue;
+        }
+        dotted = p.path.removesuffix(".jac").replace("/", ".");
+        names = _pub_names(p.code);
+        keep: list[str] = [];
+        dropped: list[str] = [];
+        for n in names {
+            if n in taken {
+                dropped.append(n);
+            } else {
+                taken.append(n);
+                keep.append(n);
+            }
+        }
+        if dropped {
+            lines.append(
+                "# " + p.path + ": " + ", ".join(dropped)
+                + " already exported by an earlier pane, not imported here"
+            );
+        }
+        if keep {
+            lines.append("import from " + dotted + " { " + ", ".join(keep) + " }");
+        } elif not names {
+            lines.append("import " + dotted + ";");
+        }
+    }
+    lines.append("");
+    lines.append("def:pub studio_manifest() -> list[str] {");
+    lines.append("    return " + str([p.path for p in _compiling_panes(s)]) + ";");
+    lines.append("}");
+    return chr(10).join(lines);
 }
 
 def _write_preview(s: Studio) -> list[str] {
@@ -670,7 +854,7 @@ walker:pub Advance {
             disengage;
         }
 
-        siblings = _siblings(s, self.path);
+        siblings = _shared_context(s, self.path);
         step = _open_step(run, stage);
         run.status = stage;
 
@@ -793,7 +977,7 @@ def:pub stream_hop(path: str, handle: str) -> Generator {
     stage = _next_stage(run);
     if stage == "planner" {
         report _plan(
-            path, p.code, run.instruction, _siblings(s, path), jac_primer()
+            path, p.code, run.instruction, _shared_context(s, path), jac_primer()
         );
         return;
     }
@@ -803,7 +987,7 @@ def:pub stream_hop(path: str, handle: str) -> Generator {
             p.code,
             run.instruction,
             _step_output(run, "planner"),
-            _siblings(s, path),
+            _shared_context(s, path),
             jac_primer()
         );
         return;
@@ -897,9 +1081,17 @@ walker:pub Edit {
         p.code = self.code;
         p.version += 1;
         p.updated = time.time();
+        _reindex(p);
         _touch(s);
         report {"pane": _pane_json(p), "version": s.version};
     }
+}
+
+# What one agent is told about the others. Exposed because "show me what the
+# agent knows" is a fair question to be able to answer at a demo, and it reveals
+# nothing the studio UI does not already display.
+def:pub agent_context(path: str) -> str {
+    return _shared_context(_studio(root), path);
 }
 
 walker:pub Assemble {
@@ -911,6 +1103,11 @@ walker:pub Assemble {
         written = _write_preview(s);
         status = _restart_preview();
         _touch(s);
-        report {"written": written, "preview": status, "version": s.version};
+        report {
+            "written": written,
+            "preview": status,
+            "collisions": _collisions(s),
+            "version": s.version
+        };
     }
 }

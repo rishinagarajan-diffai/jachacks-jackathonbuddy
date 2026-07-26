@@ -54,6 +54,11 @@
   .who b { font-weight: 500; }
   .off { opacity: .4; }
 
+  .warn {
+    display: none; padding: 6px 12px; font-size: 12px;
+    background: #2a1a1c; color: var(--red); border-bottom: 1px solid #47262a;
+  }
+  .warn b { color: var(--yellow); font-weight: 500; }
   main { display: grid; grid-template-columns: 1fr 1fr; overflow: hidden; background: var(--bg); }
 
   /* left: stacked split panes */
@@ -170,6 +175,8 @@
   <div class="who" id="presence"></div>
 </div>
 
+<div class="warn" id="warn"></div>
+
 <main>
   <section id="panes"></section>
   <aside>
@@ -268,6 +275,20 @@ function trace(p) {
 
 function paint(snap) {
   presence(snap.members);
+
+  /* Two panes exporting the same name means one of them gets dropped at
+     assemble. Ownership cannot prevent it (different files, different owners) so
+     the studio has to say so out loud. */
+  const warn = document.getElementById("warn");
+  const clashes = snap.collisions || [];
+  if (clashes.length) {
+    warn.style.display = "block";
+    warn.innerHTML = "name collision: " + clashes.map(c =>
+      `<b>${c.kind} ${c.name}</b> declared by ${c.panes.join(" and ")}`
+    ).join("; ") + ". First one wins at assemble, the rest are dropped.";
+  } else {
+    warn.style.display = "none";
+  }
   const host = document.getElementById("panes");
 
   /* Carry live typing across the repaint: prompt boxes, unsaved pane edits, and
@@ -293,7 +314,7 @@ function paint(snap) {
         <span class="path">${p.path}</span>
         <span class="meta">${p.owner ? "@" + p.owner : "unclaimed"} v${p.version}${
           p.revisions ? " / " + p.revisions + " rev" : ""
-        }</span>
+        }${p.symbols ? " / " + p.symbols + " sym" : ""}</span>
         ${busy ? '<span class="busy">agents working...</span>' : ""}
         <button class="key" style="margin-left:auto" data-act="${mine ? "release" : "claim"}"
                 data-path="${p.path}" ${!mine && p.owner ? "disabled" : ""}

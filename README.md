@@ -69,6 +69,62 @@ in the graph-engineering framing: the reviewer exists because a graph of weak
 nodes is just slop produced in parallel, and an LLM writing an unfamiliar
 language needs a second pass.
 
+## How agents avoid stepping on each other
+
+Three mechanisms, in increasing order of how much they actually help:
+
+**1. Ownership locks.** A `Pane` is one file with one owner. Nobody else can
+prompt or edit it while you hold it. This is mutual exclusion, and it only covers
+the same-file case.
+
+**2. A shared symbol registry.** Every time a pane's code changes, its
+declarations are parsed into `Symbol` nodes hanging off the `Pane`
+(`Pane -:Declares:-> Symbol`). Each agent's prompt then carries the real
+interfaces of every other pane, who owns them, and whether an agent is editing
+one right now:
+
+```
+models.jac  (owner: rishi)
+    node Snip: slug, url, hits, created, tags, last_hit
+    edge Owns: Snip --> Snip
+    def:pub snip_count() -> dict
+api.jac  (owner: mishi)  [an agent is editing this file RIGHT NOW, stage coder:
+                          its interface may change under you]
+    def:pub ping() -> dict
+    ...
+
+These names are already declared by the panes above. Do NOT redeclare any of
+them: importing is correct, redeclaring collides and one of the two will be
+silently dropped when the app is assembled. Snip, Owns, snip_count, ping, ...
+```
+
+Before this, the only cross-agent context was each sibling's declaration lines
+truncated to 80 characters, with no field names. That failed twice, both observed
+live: a pane asked for a feed of `{title, url}` reused a sibling's `Snip` node
+(whose fields were never in the digest), compiled, and died on the first call
+with `'Snip' object has no attribute 'title'`. See `GET /function/agent_context`
+to print what any pane's agent is told.
+
+**3. Collision detection, because the first two are not enough.** Two owners
+independently declared `def:pub health()`. Assemble imported both, the second
+shadowed the first, and one owner's endpoint was replaced by the other's with no
+warning anywhere. Now:
+
+- the studio shows a red bar naming both offenders and what will happen;
+- `Assemble` reports collisions in its result;
+- the generated entry module gives the name to the **first** declarer and writes
+  the loss into the file as a comment
+  (`# probe.jac: health already exported by an earlier pane, not imported here`),
+  so resolution is deterministic and visible instead of import-order luck.
+
+The registry is a real improvement and still not a guarantee. Measured on the
+prompt that previously produced the `Snip` bug, the agent now names the sibling
+and its owner in its plan, but it still tried to delegate to that sibling's
+walker and wrote code that failed `jac check`. The gate excluded it and the
+collision detector flagged the duplicate name. That is the design working as
+intended: layered checks, each catching what the previous one missed, with
+humans told plainly when something is wrong.
+
 ## Watching the model work
 
 The owner of a pane sees the model think and type, the way a coding agent in a
